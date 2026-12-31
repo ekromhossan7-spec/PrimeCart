@@ -1,0 +1,6 @@
+{
+  "name": "Bright Gadget Boutique",
+  "description": "Full-stack gadget e-commerce storefront and admin panel powered by Turso Database, Express, and real-time WebSocket chat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
