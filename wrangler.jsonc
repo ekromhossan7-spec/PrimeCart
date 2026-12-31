@@ -1,5 +1,5 @@
 {
-  "name": "prime-cart",
+  "name": "primecart",
   "compatibility_date": "2026-12-30",
   "build": {
     "command": "npm run build"
