@@ -162,7 +162,7 @@ const AdminSettings = () => {
   return (
     <div className="space-y-6 max-w-3xl">
       <div>
-        <h1 className="font-display font-bold text-2xl">Store Settings</h1>
+        <h1 className="font-display font-bold text-2xl">Global Settings</h1>
         <p className="text-sm text-muted-foreground">Manage brand color, header branding, footer contact details, and invoice layout.</p>
       </div>
 

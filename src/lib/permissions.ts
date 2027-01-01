@@ -131,8 +131,8 @@ export const PERMISSION_MODULES: PermissionModule[] = [
   },
   {
     key: "settings",
-    label: "Store Settings",
-    description: "Manage brand color, logo, slogan, footer, and invoice branding.",
+    label: "Global Settings",
+    description: "Manage brand color, logo, favicon, footer, menu structure, and invoice branding.",
     route: "/admin/settings",
     actions: ["view", "edit", "manage"],
   },

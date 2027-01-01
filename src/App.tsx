@@ -57,6 +57,7 @@ import AdminLandingPages from "./pages/admin/LandingPages";
 import AdminLandingPageBuilder from "./pages/admin/LandingPageBuilder";
 import AdminLandingPageAnalytics from "./pages/admin/LandingPageAnalytics";
 import AdminTrackingSettings from "./pages/admin/TrackingSettings";
+import AdminMenuManagement from "./pages/admin/MenuManagement";
 
 const queryClient = new QueryClient();
 
@@ -119,6 +120,7 @@ const App = () => (
                     <Route path="landing-pages/:id" element={<AdminLandingPageBuilder />} />
                     <Route path="landing-analytics" element={<AdminLandingPageAnalytics />} />
                     <Route path="tracking-settings" element={<AdminTrackingSettings />} />
+                    <Route path="menu-management" element={<AdminMenuManagement />} />
                   </Route>
 
                   <Route path="*" element={<NotFound />} />
