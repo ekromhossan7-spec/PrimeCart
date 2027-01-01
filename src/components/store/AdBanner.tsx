@@ -18,13 +18,16 @@ const AdBanner = () => {
   if (!banner?.image_url) return null;
 
   return (
-    <section className="container mx-auto px-4 py-8">
-      <Link to={banner.link_url || "/shop"} className="block rounded-2xl overflow-hidden border border-border">
+    <section className="container mx-auto px-4 py-3 sm:py-4">
+      <Link
+        to={banner.link_url || "/shop"}
+        className="group block rounded-2xl overflow-hidden border border-border/70 shadow-xs"
+      >
         <img
           src={banner.image_url}
           alt={banner.title || "Featured promotion"}
           referrerPolicy="no-referrer"
-          className="w-full max-h-[300px] object-cover"
+          className="w-full max-h-[260px] object-cover object-center transition-transform duration-300 group-hover:scale-[1.01]"
         />
       </Link>
     </section>

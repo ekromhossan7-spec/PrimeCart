@@ -29,7 +29,7 @@ const PromoBanners = () => {
   if (banners.length === 0) return null;
 
   return (
-    <section className="container mx-auto px-4 py-12">
+    <section className="container mx-auto px-4 py-6 sm:py-8">
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         {banners.map((b, i) => (
           <Link

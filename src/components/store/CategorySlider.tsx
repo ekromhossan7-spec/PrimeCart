@@ -22,8 +22,8 @@ const CategorySlider = () => {
   if (categories.length === 0) return null;
 
   return (
-    <section className="container mx-auto px-4 py-12">
-      <div className="flex items-end justify-between mb-6 gap-4">
+    <section className="container mx-auto px-4 pt-6 pb-4 sm:pt-7 sm:pb-5">
+      <div className="flex items-end justify-between mb-4 sm:mb-5 gap-4">
         <h2 className="font-display font-bold text-2xl sm:text-3xl text-foreground">Shop by Category</h2>
         <Link to="/shop" className="text-sm font-medium text-primary hover:underline whitespace-nowrap">
           View all

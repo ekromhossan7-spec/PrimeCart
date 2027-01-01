@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#700151"/>
+  <!-- Handle + cart frame -->
+  <path
+    d="M11 16h6.5l4.6 21.5a3.2 3.2 0 0 0 3.13 2.5H47a3.2 3.2 0 0 0 3.1-2.42l3.4-13.58a2.2 2.2 0 0 0-2.13-2.75H20.8"
+    stroke="#FFFFFF"
+    stroke-width="4.6"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Bold filled basket with P monogram cutout -->
+  <path
+    d="M21.2 21.8h30.2l-3.1 15.2a1.8 1.8 0 0 1-1.76 1.44H24.6l-3.4-16.64Z"
+    fill="#FFFFFF"
+  />
+  <!-- Stylized P letter inside basket -->
+  <path
+    d="M31 24.4h7.1c3.1 0 5.1 1.75 5.1 4.55 0 2.85-2 4.6-5.1 4.6h-3.3v3.5H31V24.4Zm3.8 3.05v3.05h2.9c1.15 0 1.85-.55 1.85-1.52s-.7-1.53-1.85-1.53h-2.9Z"
+    fill="#700151"
+  />
+  <!-- Wheels -->
+  <circle cx="26.5" cy="48.5" r="4.2" fill="#FFFFFF"/>
+  <circle cx="45" cy="48.5" r="4.2" fill="#FFFFFF"/>
+</svg>

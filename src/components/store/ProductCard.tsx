@@ -15,6 +15,7 @@ export interface ProductCardData {
   in_stock?: boolean | null;
   stock_quantity?: number | null;
   short_description?: string | null;
+  category_id?: string | null;
 }
 
 const ProductCard = ({ product }: { product: ProductCardData }) => {

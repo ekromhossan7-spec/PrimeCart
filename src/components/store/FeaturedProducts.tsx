@@ -17,8 +17,8 @@ const FeaturedProducts = () => {
   if (!loading && products.length === 0) return null;
 
   return (
-    <section className="container mx-auto px-4 py-12">
-      <div className="flex items-end justify-between mb-6 gap-4">
+    <section className="container mx-auto px-4 py-6 sm:py-8">
+      <div className="flex items-end justify-between mb-5 gap-4">
         <div>
           <h2 className="font-display font-bold text-2xl sm:text-3xl text-foreground">Featured Gadgets</h2>
           <p className="text-sm text-muted-foreground mt-1">Hand-picked tech favorites ready to ship</p>

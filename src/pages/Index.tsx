@@ -6,6 +6,7 @@ import FeaturedProducts from "@/components/store/FeaturedProducts";
 import AdBanner from "@/components/store/AdBanner";
 import PromoBanners from "@/components/store/PromoBanners";
 import AllProducts from "@/components/store/AllProducts";
+import MoneyBackGuarantee from "@/components/store/MoneyBackGuarantee";
 import WhyChooseUs from "@/components/store/WhyChooseUs";
 import CustomerReviews from "@/components/store/CustomerReviews";
 import Footer from "@/components/store/Footer";
@@ -23,6 +24,7 @@ const Index = () => {
         <AdBanner />
         <PromoBanners />
         <AllProducts />
+        <MoneyBackGuarantee />
         <WhyChooseUs />
         <CustomerReviews />
       </main>

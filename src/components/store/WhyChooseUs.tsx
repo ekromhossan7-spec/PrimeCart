@@ -47,7 +47,7 @@ const WhyChooseUs = () => {
   }, []);
 
   return (
-    <section className="container mx-auto px-4 py-14 space-y-12">
+    <section className="container mx-auto px-4 py-8 sm:py-10 space-y-10 sm:space-y-12">
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         {points.slice(0, 3).map((point, idx) => {
           const Icon = ICONS[idx % ICONS.length];

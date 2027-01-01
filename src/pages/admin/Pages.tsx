@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { Plus, Trash2, Palette } from "lucide-react";
+import { Plus, Trash2, Palette, ShieldCheck } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,11 @@ const AdminPages = () => {
     button_link: "/shop",
   });
   const [adBanner, setAdBanner] = useState({ title: "", image_url: "", link_url: "/shop", active: false });
+  const [guarantee, setGuarantee] = useState({
+    active: true,
+    title: "100% Money Back Guarantee",
+    description: "If you're not completely satisfied with your purchase, return it within 7 days for a full refund. No questions asked.",
+  });
   const [announcements, setAnnouncements] = useState("");
   const [sliders, setSliders] = useState<any[]>([]);
   const [newSlider, setNewSlider] = useState({ image_url: "", link_url: "/shop" });
@@ -30,7 +35,7 @@ const AdminPages = () => {
 
   const loadAll = async () => {
     const [settings, sl] = await Promise.all([
-      api<Record<string, any>>("/api/settings?keys=hero_settings,ad_banner_settings,top_bar_announcements,about_page_settings,contact_page_settings").catch(() => ({} as Record<string, any>)),
+      api<Record<string, any>>("/api/settings?keys=hero_settings,ad_banner_settings,guarantee_banner_settings,top_bar_announcements,about_page_settings,contact_page_settings").catch(() => ({} as Record<string, any>)),
       api<any[]>("/api/admin/sliders").catch(() => []),
     ]);
     if (settings.hero_settings) {
@@ -47,6 +52,14 @@ const AdminPages = () => {
       }));
     }
     if (settings.ad_banner_settings) setAdBanner((p) => ({ ...p, ...settings.ad_banner_settings }));
+    if (settings.guarantee_banner_settings) {
+      const gb = settings.guarantee_banner_settings;
+      setGuarantee((p) => ({
+        active: gb.active !== false,
+        title: gb.title ?? p.title,
+        description: gb.description ?? p.description,
+      }));
+    }
     if (Array.isArray(settings.top_bar_announcements)) setAnnouncements(settings.top_bar_announcements.join("\n"));
     if (settings.about_page_settings) setAbout((p) => ({ ...p, ...settings.about_page_settings }));
     if (settings.contact_page_settings) setContact((p) => ({ ...p, ...settings.contact_page_settings }));
@@ -179,6 +192,49 @@ const AdminPages = () => {
               Show ad banner on homepage
             </label>
             <Button onClick={() => saveKey("ad_banner_settings", adBanner)}>Save Ad Banner</Button>
+          </Card>
+
+          <Card className="p-6 border-border space-y-4">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-5 w-5 text-primary" />
+              <h2 className="font-semibold text-base">100% Money-Back Guarantee Banner</h2>
+            </div>
+            <label className="flex items-center gap-2 text-sm font-medium cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={guarantee.active}
+                onChange={(e) => setGuarantee({ ...guarantee, active: e.target.checked })}
+                className="h-4 w-4 accent-primary rounded cursor-pointer"
+              />
+              Show Money-Back Guarantee banner on homepage
+            </label>
+            <div className="space-y-3">
+              <div>
+                <Label>Banner Title</Label>
+                <Input
+                  value={guarantee.title}
+                  onChange={(e) => setGuarantee({ ...guarantee, title: e.target.value })}
+                  placeholder="100% Money Back Guarantee"
+                />
+              </div>
+              <div>
+                <Label>Description</Label>
+                <Textarea
+                  value={guarantee.description}
+                  onChange={(e) => setGuarantee({ ...guarantee, description: e.target.value })}
+                  rows={3}
+                  placeholder="If you're not completely satisfied with your purchase, return it within 7 days for a full refund. No questions asked."
+                />
+              </div>
+            </div>
+            <div className="rounded-xl bg-primary px-5 py-6 text-center text-primary-foreground">
+              <ShieldCheck className="h-8 w-8 mx-auto opacity-80" strokeWidth={1.85} />
+              <p className="font-display font-bold text-lg mt-2">{guarantee.title || "100% Money Back Guarantee"}</p>
+              <p className="text-xs opacity-80 max-w-md mx-auto mt-1 leading-relaxed">
+                {guarantee.description || "If you're not completely satisfied with your purchase, return it within 7 days for a full refund. No questions asked."}
+              </p>
+            </div>
+            <Button onClick={() => saveKey("guarantee_banner_settings", guarantee)}>Save Guarantee Banner</Button>
           </Card>
         </TabsContent>
 

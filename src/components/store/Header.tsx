@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Search, ShoppingCart, Heart, User, Menu, X, ShieldCheck } from "lucide-react";
 import { useCart } from "@/contexts/CartContext";
 import { useWishlist } from "@/contexts/WishlistContext";
@@ -13,6 +13,7 @@ const Header = () => {
   const { items: wishlistItems } = useWishlist();
   const { user } = useAuth();
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const [searchOpen, setSearchOpen] = useState(false);
   const [mobileMenu, setMobileMenu] = useState(false);
   const [query, setQuery] = useState("");
@@ -51,16 +52,21 @@ const Header = () => {
           </Link>
         </div>
 
-        <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-muted-foreground">
-          {navLinks.map((link) => (
-            <Link
-              key={link.to}
-              to={link.to}
-              className="hover:text-primary transition-colors whitespace-nowrap shrink-0"
-            >
-              {link.label}
-            </Link>
-          ))}
+        <nav className="hidden md:flex items-center gap-8 lg:gap-10 text-[15px] font-normal tracking-[0.01em] text-foreground/80">
+          {navLinks.map((link) => {
+            const isActive = link.to === "/" ? pathname === "/" : pathname.startsWith(link.to);
+            return (
+              <Link
+                key={link.to}
+                to={link.to}
+                className={`relative py-1.5 whitespace-nowrap shrink-0 transition-colors duration-200 hover:text-primary after:content-[''] after:absolute after:left-0 after:bottom-0 after:h-[2px] after:w-full after:rounded-full after:bg-primary after:origin-center after:transition-transform after:duration-200 hover:after:scale-x-100 ${
+                  isActive ? "text-primary font-medium after:scale-x-100" : "after:scale-x-0"
+                }`}
+              >
+                {link.label}
+              </Link>
+            );
+          })}
         </nav>
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -136,16 +142,21 @@ const Header = () => {
 
       {mobileMenu && (
         <div className="md:hidden border-t border-border bg-background px-4 py-4 space-y-2">
-          {navLinks.map((link) => (
-            <Link
-              key={link.to}
-              to={link.to}
-              onClick={() => setMobileMenu(false)}
-              className="block py-2 text-sm font-medium text-foreground hover:text-primary"
-            >
-              {link.label}
-            </Link>
-          ))}
+          {navLinks.map((link) => {
+            const isActive = link.to === "/" ? pathname === "/" : pathname.startsWith(link.to);
+            return (
+              <Link
+                key={link.to}
+                to={link.to}
+                onClick={() => setMobileMenu(false)}
+                className={`block py-2.5 text-[15px] transition-colors hover:text-primary ${
+                  isActive ? "text-primary font-medium" : "font-normal text-foreground"
+                }`}
+              >
+                {link.label}
+              </Link>
+            );
+          })}
           {user?.isAdmin && (
             <Link
               to="/admin"
