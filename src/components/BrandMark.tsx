@@ -1,4 +1,4 @@
-import { useBrand } from "@/contexts/BrandContext";
+import { DEFAULT_LOGO_URL, useBrand } from "@/contexts/BrandContext";
 
 interface BrandMarkProps {
   size?: "sm" | "md" | "lg";
@@ -45,6 +45,13 @@ const BrandMark = ({
         src={resolvedLogoSrc}
         alt={storeName}
         referrerPolicy="no-referrer"
+        onError={(e) => {
+          const img = e.currentTarget;
+          if (!img.dataset.fallbackApplied) {
+            img.dataset.fallbackApplied = "1";
+            img.src = DEFAULT_LOGO_URL;
+          }
+        }}
         className={`${imgHeight} w-auto max-w-[140px] object-contain shrink-0 transition-transform duration-200 group-hover:scale-105`}
       />
       <span className={`flex flex-col leading-none ${layout === "stacked" ? "items-center" : "items-start"}`}>

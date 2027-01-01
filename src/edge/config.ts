@@ -36,9 +36,17 @@ export interface CloudflareEnv {
   RESEND_API_KEY?: string;
   EMAIL_FROM?: string;
   UPLOADS_BUCKET?: R2BucketLike;
+  primecartr2?: R2BucketLike;
 }
 
-export function readEnv(env: CloudflareEnv | undefined, key: Exclude<keyof CloudflareEnv, "UPLOADS_BUCKET">): string {
+export function getUploadsBucket(env: CloudflareEnv | undefined): R2BucketLike | undefined {
+  return env?.UPLOADS_BUCKET || env?.primecartr2;
+}
+
+export function readEnv(
+  env: CloudflareEnv | undefined,
+  key: Exclude<keyof CloudflareEnv, "UPLOADS_BUCKET" | "primecartr2">
+): string {
   const fromBinding = env?.[key];
   if (typeof fromBinding === "string" && fromBinding.trim()) {
     return fromBinding.trim();

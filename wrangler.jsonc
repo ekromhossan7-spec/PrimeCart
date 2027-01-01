@@ -11,5 +11,11 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*", "/uploads/*", "/landing/*"]
-  }
+  },
+  "r2_buckets": [
+    {
+      "binding": "UPLOADS_BUCKET",
+      "bucket_name": "primecart"
+    }
+  ]
 }

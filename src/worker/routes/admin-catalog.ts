@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { readEnv } from "../../edge/config.ts";
+import { getUploadsBucket, readEnv } from "../../edge/config.ts";
 import { jsonResponse } from "../../edge/auth.ts";
 import {
   decryptSecretEdge,
@@ -157,21 +157,23 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
       "pages.create", "pages.edit", "settings.edit", "landing_pages.create", "landing_pages.edit"
     );
     if (guard instanceof Response) return guard;
-    if (!rc.env.UPLOADS_BUCKET) {
+    const bucket = getUploadsBucket(rc.env);
+    if (!bucket) {
       return jsonResponse({ error: "Image storage (R2 bucket UPLOADS_BUCKET) is not bound on this Cloudflare Worker yet." }, 503);
     }
     const form = await rc.request.formData();
     const file = form.get("file");
     if (!(file instanceof File)) return jsonResponse({ error: "No file uploaded." }, 400);
-    const uploaded = await uploadImageToR2(rc.env.UPLOADS_BUCKET, file);
+    const uploaded = await uploadImageToR2(bucket, file);
     return jsonResponse(uploaded, 201);
   });
 
   router.delete("/api/admin/uploads/:filename", async (rc: RouteContext) => {
     const guard = requireAnyPermission(rc, "products.edit", "products.delete", "categories.edit", "pages.edit", "settings.edit");
     if (guard instanceof Response) return guard;
-    if (!rc.env.UPLOADS_BUCKET) return jsonResponse({ ok: true });
-    await deleteImageFromR2(rc.env.UPLOADS_BUCKET, rc.params.filename || "");
+    const bucket = getUploadsBucket(rc.env);
+    if (!bucket) return jsonResponse({ ok: true });
+    await deleteImageFromR2(bucket, rc.params.filename || "");
     return jsonResponse({ ok: true });
   });
 
@@ -800,6 +802,7 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
 }
 
 export async function handleUploadServe(env: WorkerEnv, rawFilename: string): Promise<Response> {
-  if (!env.UPLOADS_BUCKET) return new Response("Not found", { status: 404 });
-  return serveImageFromR2(env.UPLOADS_BUCKET, rawFilename);
+  const bucket = getUploadsBucket(env);
+  if (!bucket) return new Response("Not found", { status: 404 });
+  return serveImageFromR2(bucket, rawFilename);
 }
