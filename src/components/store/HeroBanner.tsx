@@ -98,7 +98,10 @@ const HeroBanner = () => {
           show_indicators: hs.show_indicators !== false,
           right_mode: hs.right_mode === "image" ? "image" : "text",
           right_image_url: typeof hs.right_image_url === "string" ? hs.right_image_url : "",
-          right_image_link: typeof hs.right_image_link === "string" && hs.right_image_link.trim() ? hs.right_image_link : "/shop",
+          right_image_link:
+            typeof hs.right_image_link === "string" && hs.right_image_link.trim()
+              ? hs.right_image_link
+              : "/shop",
           right_image_alt: typeof hs.right_image_alt === "string" ? hs.right_image_alt : "Featured promotion",
           show_text: hs.show_text !== false,
           show_badge: hs.show_badge !== false,
@@ -143,13 +146,13 @@ const HeroBanner = () => {
   const showNext = () => setIdx((p) => (p + 1) % sliders.length);
 
   return (
-    <section className="container mx-auto px-4 pt-4 sm:pt-5 pb-2">
-      <div className="grid grid-cols-1 lg:grid-cols-[7fr_3fr] lg:h-[400px] w-full overflow-hidden rounded-2xl border border-border/70 shadow-sm bg-card">
-        {/* LEFT 70% (840x400 on 1200px desktop) — Multi-Image Carousel */}
+    <section className="container mx-auto px-4 pt-5 sm:pt-6 pb-3 sm:pb-4">
+      <div className="grid grid-cols-1 md:grid-cols-[7fr_3fr] gap-4 lg:gap-5 items-stretch">
+        {/* LEFT 70% — Clean Separated Carousel Card */}
         <div
           onMouseEnter={() => setPaused(true)}
           onMouseLeave={() => setPaused(false)}
-          className="group relative w-full overflow-hidden aspect-[16/9] sm:aspect-[21/10] lg:aspect-auto lg:h-[400px] bg-muted/60"
+          className="group relative w-full overflow-hidden rounded-xl border border-black/5 shadow-sm aspect-[16/8] md:aspect-auto md:h-[260px] lg:h-[325px] xl:h-[350px] bg-muted"
           style={!hasSlides ? { backgroundImage: brandPanelBg } : undefined}
         >
           {hasSlides ? (
@@ -166,20 +169,11 @@ const HeroBanner = () => {
                     isActive ? "opacity-100 z-[1]" : "opacity-0 z-0 pointer-events-none"
                   }`}
                 >
-                  {/* Soft ambient backdrop prevents empty bars without cropping mismatched aspect ratios */}
-                  <img
-                    src={slide.image_url}
-                    alt=""
-                    aria-hidden="true"
-                    referrerPolicy="no-referrer"
-                    className="absolute inset-0 w-full h-full object-cover object-center scale-110 blur-xl opacity-35 select-none pointer-events-none"
-                  />
-                  {/* Full uncropped foreground image */}
                   <img
                     src={slide.image_url}
                     alt={hero.title || `Featured slide ${i + 1}`}
                     referrerPolicy="no-referrer"
-                    className="relative z-[1] w-full h-full object-contain object-center select-none"
+                    className="w-full h-full object-cover object-center select-none"
                   />
                 </Link>
               );
@@ -196,33 +190,33 @@ const HeroBanner = () => {
             </div>
           )}
 
-          {/* Manual Arrow Controls */}
+          {/* Subtle Arrows Revealed on Hover */}
           {hasSlides && sliders.length > 1 && hero.show_arrows !== false && (
             <>
               <button
                 type="button"
                 aria-label="Previous slide"
                 onClick={showPrev}
-                className="z-20 absolute left-3 top-1/2 -translate-y-1/2 h-9 w-9 rounded-full bg-white/88 hover:bg-white border border-black/5 backdrop-blur-md flex items-center justify-center shadow-md transition-all duration-200 hover:scale-105 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
+                className="z-20 absolute left-3 top-1/2 -translate-y-1/2 h-8 w-8 sm:h-9 sm:w-9 rounded-full bg-white/88 hover:bg-white border border-black/5 backdrop-blur-md flex items-center justify-center shadow-md transition-all duration-200 hover:scale-105 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                 style={{ color: palette.hex }}
               >
-                <ChevronLeft className="h-5 w-5" />
+                <ChevronLeft className="h-4 w-4 sm:h-5 sm:w-5" />
               </button>
               <button
                 type="button"
                 aria-label="Next slide"
                 onClick={showNext}
-                className="z-20 absolute right-3 top-1/2 -translate-y-1/2 h-9 w-9 rounded-full bg-white/88 hover:bg-white border border-black/5 backdrop-blur-md flex items-center justify-center shadow-md transition-all duration-200 hover:scale-105 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100"
+                className="z-20 absolute right-3 top-1/2 -translate-y-1/2 h-8 w-8 sm:h-9 sm:w-9 rounded-full bg-white/88 hover:bg-white border border-black/5 backdrop-blur-md flex items-center justify-center shadow-md transition-all duration-200 hover:scale-105 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                 style={{ color: palette.hex }}
               >
-                <ChevronRight className="h-5 w-5" />
+                <ChevronRight className="h-4 w-4 sm:h-5 sm:w-5" />
               </button>
             </>
           )}
 
-          {/* Indicator Dots matching reference screenshot: round muted dots + brand-colored active pill */}
+          {/* Bottom-Left Carousel Dots Matching Reference */}
           {hasSlides && sliders.length > 1 && hero.show_indicators !== false && (
-            <div className="z-20 absolute bottom-3.5 left-1/2 -translate-x-1/2 flex items-center gap-2 px-2 py-1">
+            <div className="z-20 absolute bottom-3.5 left-4 sm:bottom-4 sm:left-5 flex items-center gap-2">
               {sliders.map((s, i) => {
                 const isActive = i === safeIdx;
                 return (
@@ -232,8 +226,8 @@ const HeroBanner = () => {
                     aria-label={`Slide ${i + 1}`}
                     aria-current={isActive ? "true" : undefined}
                     onClick={() => setIdx(i)}
-                    className={`h-2.5 rounded-full transition-all duration-300 motion-reduce:transition-none shadow-sm ${
-                      isActive ? "w-7" : "w-2.5 bg-white/75 hover:bg-white"
+                    className={`h-2.5 w-2.5 rounded-full transition-all duration-300 motion-reduce:transition-none shadow-sm ring-1 ring-white/40 ${
+                      isActive ? "scale-110" : "bg-white/75 hover:bg-white"
                     }`}
                     style={isActive ? { backgroundColor: palette.hex } : undefined}
                   />
@@ -243,27 +237,20 @@ const HeroBanner = () => {
           )}
         </div>
 
-        {/* RIGHT 30% (360x400 on 1200px desktop) — Dynamic Content Area */}
+        {/* RIGHT 30% — Separated Card (Fixed Image Mode OR Text Content Mode) */}
         {rightMode === "image" ? (
-          <div className="relative w-full overflow-hidden border-t lg:border-t-0 lg:border-l border-border/50 aspect-[16/9] sm:aspect-[21/9] lg:aspect-auto lg:h-[400px] bg-muted/60">
+          <div className="relative w-full overflow-hidden rounded-xl border border-black/5 shadow-sm aspect-[16/9] sm:aspect-[2/1] md:aspect-auto md:h-[260px] lg:h-[325px] xl:h-[350px] bg-muted">
             {hasRightImage ? (
               <Link
                 to={hero.right_image_link || "/shop"}
-                className="group relative block w-full h-full overflow-hidden"
+                className="group block w-full h-full overflow-hidden"
                 aria-label={hero.right_image_alt || "Featured promotion"}
               >
                 <img
                   src={hero.right_image_url}
-                  alt=""
-                  aria-hidden="true"
-                  referrerPolicy="no-referrer"
-                  className="absolute inset-0 w-full h-full object-cover object-center scale-110 blur-xl opacity-35 select-none pointer-events-none"
-                />
-                <img
-                  src={hero.right_image_url}
                   alt={hero.right_image_alt || "Featured promotion"}
                   referrerPolicy="no-referrer"
-                  className="relative z-[1] w-full h-full object-contain object-center transition-transform duration-300 group-hover:scale-[1.02] select-none"
+                  className="w-full h-full object-cover object-center transition-transform duration-300 group-hover:scale-[1.02] select-none"
                 />
               </Link>
             ) : (
@@ -280,26 +267,26 @@ const HeroBanner = () => {
           </div>
         ) : (
           <div
-            className="relative w-full overflow-hidden border-t lg:border-t-0 lg:border-l border-border/50 flex flex-col justify-center p-6 sm:p-7 lg:h-[400px]"
+            className="relative w-full overflow-hidden rounded-xl border border-black/5 shadow-sm flex flex-col justify-center p-5 sm:p-6 md:h-[260px] lg:h-[325px] xl:h-[350px]"
             style={{ backgroundImage: brandPanelBg, color: palette.fgHex }}
           >
-            {/* Subtle decorative accent ring */}
+            {/* Subtle decorative accent glow */}
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute -top-12 -right-12 h-40 w-40 rounded-full opacity-20"
+              className="pointer-events-none absolute -top-12 -right-12 h-36 w-36 rounded-full opacity-20"
               style={{ backgroundColor: palette.lightHex }}
             />
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute -bottom-14 -left-10 h-36 w-36 rounded-full opacity-15"
+              className="pointer-events-none absolute -bottom-14 -left-10 h-32 w-32 rounded-full opacity-15"
               style={{ backgroundColor: "#ffffff" }}
             />
 
             {hero.show_text !== false && (
-              <div className="relative z-10 flex flex-col gap-3">
+              <div className="relative z-10 flex flex-col gap-2.5">
                 {hero.show_badge !== false && hero.badge && (
                   <span
-                    className="self-start inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold tracking-wide border backdrop-blur-md"
+                    className="self-start inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold tracking-wide border backdrop-blur-md"
                     style={{
                       backgroundColor: `rgba(${r},${g},${b},0.45)`,
                       borderColor: `rgba(${lr},${lg},${lb},0.55)`,
@@ -311,22 +298,22 @@ const HeroBanner = () => {
                   </span>
                 )}
 
-                <h1 className="font-display font-bold text-2xl sm:text-[1.6rem] xl:text-[1.75rem] leading-[1.15] tracking-tight text-white">
+                <h1 className="font-display font-bold text-xl md:text-lg lg:text-[1.45rem] xl:text-[1.65rem] leading-[1.15] tracking-tight text-white">
                   {hero.title || DEFAULT_HERO_CONFIG.title}
                 </h1>
 
                 {hero.show_subtitle !== false && (
-                  <p className="text-xs sm:text-[13.5px] leading-relaxed text-white/88 line-clamp-3">
+                  <p className="text-xs lg:text-[13px] leading-relaxed text-white/88 line-clamp-3 md:line-clamp-2 lg:line-clamp-3">
                     {hero.subtitle || DEFAULT_HERO_CONFIG.subtitle}
                   </p>
                 )}
 
                 {hero.show_tags !== false && tags.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  <div className="hidden lg:flex flex-wrap gap-1.5 pt-0.5">
                     {tags.map((tag) => (
                       <span
                         key={tag}
-                        className="inline-flex items-center px-2.5 py-0.5 rounded-md text-[10.5px] font-medium bg-white/14 border border-white/25 text-white"
+                        className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-medium bg-white/14 border border-white/25 text-white"
                       >
                         {tag}
                       </span>
@@ -335,12 +322,12 @@ const HeroBanner = () => {
                 )}
 
                 {(hero.show_button !== false || hero.show_secondary_button !== false) && (
-                  <div className="flex flex-wrap items-center gap-2 pt-2">
+                  <div className="flex flex-wrap items-center gap-2 pt-1.5">
                     {hero.show_button !== false && (
                       <Button
                         asChild
                         size="sm"
-                        className="bg-white hover:bg-white/95 font-semibold px-4 shadow-sm"
+                        className="bg-white hover:bg-white/95 font-semibold px-3.5 shadow-sm"
                         style={{ color: palette.hex }}
                       >
                         <Link to={hero.button_link || "/shop"}>
@@ -354,7 +341,7 @@ const HeroBanner = () => {
                         asChild
                         variant="outline"
                         size="sm"
-                        className="border-white/50 bg-transparent text-white hover:bg-white/15 hover:text-white font-medium px-3.5"
+                        className="border-white/50 bg-transparent text-white hover:bg-white/15 hover:text-white font-medium px-3"
                       >
                         <Link to={hero.secondary_button_link || "/track-order"}>
                           {hero.secondary_button_text || "Track Order"}
