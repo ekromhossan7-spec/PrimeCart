@@ -144,12 +144,12 @@ const HeroBanner = () => {
 
   return (
     <section className="container mx-auto px-4 pt-4 sm:pt-5 pb-2">
-      <div className="grid grid-cols-1 lg:grid-cols-[7fr_3fr] gap-3 sm:gap-4 items-stretch">
-        {/* LEFT 70% — Multi-Image Carousel */}
+      <div className="grid grid-cols-1 lg:grid-cols-[7fr_3fr] lg:h-[400px] w-full overflow-hidden rounded-2xl border border-border/70 shadow-sm bg-card">
+        {/* LEFT 70% (840x400 on 1200px desktop) — Multi-Image Carousel */}
         <div
           onMouseEnter={() => setPaused(true)}
           onMouseLeave={() => setPaused(false)}
-          className="group relative w-full overflow-hidden rounded-2xl border border-border/70 shadow-sm aspect-[16/9] sm:aspect-[16/8] lg:aspect-auto lg:h-[360px] xl:h-[400px] bg-muted/60"
+          className="group relative w-full overflow-hidden aspect-[16/9] sm:aspect-[21/10] lg:aspect-auto lg:h-[400px] bg-muted/60"
           style={!hasSlides ? { backgroundImage: brandPanelBg } : undefined}
         >
           {hasSlides ? (
@@ -243,9 +243,9 @@ const HeroBanner = () => {
           )}
         </div>
 
-        {/* RIGHT 30% — Dynamic Content Area (Mode A: Text Content OR Mode B: Fixed Image) */}
+        {/* RIGHT 30% (360x400 on 1200px desktop) — Dynamic Content Area */}
         {rightMode === "image" ? (
-          <div className="relative w-full overflow-hidden rounded-2xl border border-border/70 shadow-sm aspect-[16/9] sm:aspect-[16/7] lg:aspect-auto lg:h-[360px] xl:h-[400px] bg-muted/60">
+          <div className="relative w-full overflow-hidden border-t lg:border-t-0 lg:border-l border-border/50 aspect-[16/9] sm:aspect-[21/9] lg:aspect-auto lg:h-[400px] bg-muted/60">
             {hasRightImage ? (
               <Link
                 to={hero.right_image_link || "/shop"}
@@ -280,7 +280,7 @@ const HeroBanner = () => {
           </div>
         ) : (
           <div
-            className="relative w-full rounded-2xl border border-border/50 shadow-sm overflow-hidden flex flex-col justify-center p-6 sm:p-7 lg:h-[360px] xl:h-[400px]"
+            className="relative w-full overflow-hidden border-t lg:border-t-0 lg:border-l border-border/50 flex flex-col justify-center p-6 sm:p-7 lg:h-[400px]"
             style={{ backgroundImage: brandPanelBg, color: palette.fgHex }}
           >
             {/* Subtle decorative accent ring */}
@@ -311,7 +311,7 @@ const HeroBanner = () => {
                   </span>
                 )}
 
-                <h1 className="font-display font-bold text-2xl sm:text-[1.65rem] xl:text-[1.85rem] leading-[1.15] tracking-tight text-white">
+                <h1 className="font-display font-bold text-2xl sm:text-[1.6rem] xl:text-[1.75rem] leading-[1.15] tracking-tight text-white">
                   {hero.title || DEFAULT_HERO_CONFIG.title}
                 </h1>
 
