@@ -114,7 +114,7 @@ const HeroBanner = () => {
 
   return (
     <section
-      className="relative w-full overflow-hidden min-h-[430px] sm:min-h-[460px] lg:min-h-[500px] xl:min-h-[540px] flex items-center"
+      className="relative w-full overflow-hidden min-h-[340px] sm:min-h-[370px] lg:min-h-[410px] xl:min-h-[440px] flex items-center"
       style={!hasImage ? { backgroundImage: fallbackBg } : undefined}
     >
       {/* Full-bleed 100% Hero Background Image */}
@@ -135,8 +135,8 @@ const HeroBanner = () => {
 
       {/* Content Container: keeps 30% text zone on the left & 60%+ clear image on the right */}
       {hero.show_text !== false && (
-        <div className="relative z-10 w-full max-w-[1600px] mx-auto px-6 sm:px-8 lg:px-10 py-14 lg:py-16 flex items-center">
-          <div className={`w-full ${hasImage ? "lg:w-[32%] lg:min-w-[320px] max-w-md" : "max-w-3xl"} space-y-4`}>
+        <div className="relative z-10 w-full max-w-[1600px] mx-auto px-6 sm:px-8 lg:px-10 py-9 lg:py-11 flex items-center">
+          <div className={`w-full ${hasImage ? "lg:w-[32%] lg:min-w-[320px] max-w-md" : "max-w-3xl"} space-y-3`}>
             <div className="flex flex-wrap items-center gap-1.5">
               {hero.badge && (
                 <span
@@ -172,7 +172,7 @@ const HeroBanner = () => {
               {hero.subtitle || DEFAULT_HERO.subtitle}
             </p>
 
-            <div className="flex flex-wrap items-center gap-2.5 pt-2">
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
               <Button
                 asChild
                 size="default"
