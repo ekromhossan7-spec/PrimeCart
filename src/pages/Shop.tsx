@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Search, SlidersHorizontal } from "lucide-react";
+import { Search, SlidersHorizontal, Layers, LayoutGrid } from "lucide-react";
 import TopBar from "@/components/store/TopBar";
 import Header from "@/components/store/Header";
 import Footer from "@/components/store/Footer";
@@ -15,6 +15,7 @@ interface Category {
   id: string;
   name: string;
   slug: string;
+  image_url?: string | null;
 }
 
 interface FullProduct extends ProductCardData {
@@ -30,6 +31,7 @@ const Shop = () => {
   const [sort, setSort] = useState("newest");
   const [priceRange, setPriceRange] = useState<[number, number]>([0, 100000]);
   const [maxPrice, setMaxPrice] = useState(100000);
+  const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
   const activeCategorySlug = searchParams.get("category") || "";
 
@@ -123,22 +125,38 @@ const Shop = () => {
                 <SlidersHorizontal className="h-4 w-4 text-primary" />
                 <span>Categories</span>
               </div>
-              <div className="flex flex-col gap-1">
+              <div className="flex flex-col gap-1.5">
                 <button
                   type="button"
                   onClick={() => selectCategory("")}
-                  className={`text-left px-3 py-1.5 rounded-lg text-sm transition-colors ${!activeCategorySlug ? "bg-secondary text-primary font-semibold" : "text-muted-foreground hover:text-foreground"}`}
+                  className={`flex items-center gap-3 w-full text-left px-2.5 py-1.5 rounded-lg text-sm transition-colors ${!activeCategorySlug ? "bg-secondary text-primary font-semibold" : "text-muted-foreground hover:text-foreground hover:bg-muted/40"}`}
                 >
-                  All Categories
+                  <span className="h-8 w-8 rounded-lg bg-muted/80 border border-border/50 flex items-center justify-center shrink-0">
+                    <LayoutGrid className="h-4 w-4" />
+                  </span>
+                  <span className="truncate">All Categories</span>
                 </button>
                 {categories.map((cat) => (
                   <button
                     key={cat.id}
                     type="button"
                     onClick={() => selectCategory(cat.slug)}
-                    className={`text-left px-3 py-1.5 rounded-lg text-sm transition-colors ${activeCategorySlug === cat.slug ? "bg-secondary text-primary font-semibold" : "text-muted-foreground hover:text-foreground"}`}
+                    className={`flex items-center gap-3 w-full text-left px-2.5 py-1.5 rounded-lg text-sm transition-colors ${activeCategorySlug === cat.slug ? "bg-secondary text-primary font-semibold" : "text-muted-foreground hover:text-foreground hover:bg-muted/40"}`}
                   >
-                    {cat.name}
+                    <span className="h-8 w-8 rounded-lg bg-muted border border-border/50 overflow-hidden flex items-center justify-center shrink-0">
+                      {cat.image_url && !brokenImages[cat.id] ? (
+                        <img
+                          src={cat.image_url}
+                          alt={cat.name}
+                          referrerPolicy="no-referrer"
+                          onError={() => setBrokenImages((prev) => ({ ...prev, [cat.id]: true }))}
+                          className="w-full h-full object-cover object-center"
+                        />
+                      ) : (
+                        <Layers className="h-4 w-4 text-muted-foreground" />
+                      )}
+                    </span>
+                    <span className="truncate">{cat.name}</span>
                   </button>
                 ))}
               </div>
