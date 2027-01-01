@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { Palette, RotateCcw, Truck, ArrowRight } from "lucide-react";
+import { Palette, RotateCcw, Truck, ArrowRight, Upload, Trash2 } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -9,9 +9,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import SingleImageUpload from "@/components/admin/SingleImageUpload";
 import { useTheme } from "@/contexts/ThemeContext";
-import { useBrand, DEFAULT_STORE_NAME, DEFAULT_TAGLINE } from "@/contexts/BrandContext";
+import {
+  useBrand,
+  DEFAULT_STORE_NAME,
+  DEFAULT_TAGLINE,
+  DEFAULT_FAVICON_URL,
+} from "@/contexts/BrandContext";
 import { DEFAULT_BRAND_COLOR, getBrandPalette, normalizeHex } from "@/lib/theme";
-import { api } from "@/lib/api";
+import { api, uploadImage } from "@/lib/api";
 import { toast } from "sonner";
 
 const PRESET_COLORS = [
@@ -25,11 +30,18 @@ const PRESET_COLORS = [
 
 const AdminSettings = () => {
   const { brandColor, setBrandColor } = useTheme();
-  const { storeName, tagline, logoUrl, setBrandConfig } = useBrand();
+  const { storeName, tagline, logoUrl, faviconUrl, setBrandConfig } = useBrand();
   const [selectedColor, setSelectedColor] = useState(brandColor);
   const [savingTheme, setSavingTheme] = useState(false);
+  const faviconFileRef = useRef<HTMLInputElement>(null);
+  const [uploadingFavicon, setUploadingFavicon] = useState(false);
 
-  const [header, setHeader] = useState({ store_name: storeName || DEFAULT_STORE_NAME, tagline: tagline || DEFAULT_TAGLINE, logo_url: logoUrl });
+  const [header, setHeader] = useState({
+    store_name: storeName || DEFAULT_STORE_NAME,
+    tagline: tagline || DEFAULT_TAGLINE,
+    logo_url: logoUrl,
+    favicon_url: faviconUrl || DEFAULT_FAVICON_URL,
+  });
   const [footer, setFooter] = useState({ store_name: "Prime Cart", description: "", email: "", phone: "", address: "", copyright: "Prime Cart. All rights reserved." });
   const [invoice, setInvoice] = useState({ store_name: "Prime Cart", tagline: "", address: "", phone: "", email: "", footer_note: "", show_tracking: true, show_notes: true });
 
@@ -81,6 +93,45 @@ const AdminSettings = () => {
     }
   };
 
+  const handleFaviconFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingFavicon(true);
+    try {
+      const lower = file.name.toLowerCase();
+      const isIcoOrSvg =
+        file.type === "image/x-icon" ||
+        file.type === "image/vnd.microsoft.icon" ||
+        file.type === "image/svg+xml" ||
+        lower.endsWith(".ico") ||
+        lower.endsWith(".svg");
+
+      if (isIcoOrSvg) {
+        if (file.size > 256 * 1024) {
+          toast.error("Favicon ICO/SVG file must be under 256 KB.");
+          return;
+        }
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("Failed to read favicon file"));
+          reader.readAsDataURL(file);
+        });
+        setHeader((prev) => ({ ...prev, favicon_url: dataUrl }));
+        toast.success("Favicon loaded — click Save Header Settings to apply site-wide.");
+      } else {
+        const url = await uploadImage(file);
+        setHeader((prev) => ({ ...prev, favicon_url: url }));
+        toast.success("Favicon uploaded — click Save Header Settings to apply site-wide.");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Favicon upload failed");
+    } finally {
+      setUploadingFavicon(false);
+      if (faviconFileRef.current) faviconFileRef.current.value = "";
+    }
+  };
+
   const save = async (key: string, value: unknown) => {
     try {
       const payload =
@@ -89,8 +140,16 @@ const AdminSettings = () => {
           : value;
       await api(`/api/admin/settings/${key}`, { method: "PUT", body: JSON.stringify({ value: payload }) });
       if (key === "header_settings" && value && typeof value === "object") {
-        const hs = value as { store_name?: string; tagline?: string; logo_url?: string };
-        setBrandConfig({ storeName: hs.store_name, tagline: hs.tagline, logoUrl: hs.logo_url }, true);
+        const hs = value as { store_name?: string; tagline?: string; logo_url?: string; favicon_url?: string };
+        setBrandConfig(
+          {
+            storeName: hs.store_name,
+            tagline: hs.tagline,
+            logoUrl: hs.logo_url,
+            faviconUrl: hs.favicon_url || DEFAULT_FAVICON_URL,
+          },
+          true
+        );
       }
       toast.success("Settings saved");
     } catch (err) {
@@ -219,12 +278,107 @@ const AdminSettings = () => {
         <p className="text-xs text-muted-foreground">
           Logo, brand name, and slogan automatically synchronize across the Storefront, Login, Admin Dashboard, and Invoices.
         </p>
-        <div className="space-y-3">
+        <div className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div><Label>Store Name</Label><Input value={header.store_name} onChange={(e) => setHeader({ ...header, store_name: e.target.value })} placeholder="Prime Cart" /></div>
             <div><Label>Brand Slogan / Subtitle</Label><Input value={header.tagline} onChange={(e) => setHeader({ ...header, tagline: e.target.value })} placeholder="Shop Smart. Live Better." /></div>
           </div>
           <div><Label>Brand Logo</Label><SingleImageUpload image={header.logo_url} onChange={(logo_url) => setHeader({ ...header, logo_url })} /></div>
+
+          {/* Favicon Management */}
+          <div className="border-t border-border pt-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <Label className="text-sm font-semibold">Browser Favicon</Label>
+                <p className="text-xs text-muted-foreground">
+                  Upload a square PNG, ICO, or SVG icon (recommended 64×64 or 128×128) for crisp display in browser tabs and bookmarks.
+                </p>
+              </div>
+              {header.favicon_url !== DEFAULT_FAVICON_URL && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="gap-1.5 text-xs"
+                  onClick={() => setHeader({ ...header, favicon_url: DEFAULT_FAVICON_URL })}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> Reset Default
+                </Button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4">
+              {/* Live multi-size preview */}
+              <div className="flex items-center gap-3 rounded-xl border border-border bg-muted/40 px-3.5 py-2.5">
+                <div className="flex flex-col items-center gap-1">
+                  <img
+                    src={header.favicon_url || DEFAULT_FAVICON_URL}
+                    alt="Favicon 32px preview"
+                    className="h-8 w-8 object-contain rounded-md"
+                  />
+                  <span className="text-[10px] text-muted-foreground">32px</span>
+                </div>
+                <div className="flex flex-col items-center gap-1">
+                  <img
+                    src={header.favicon_url || DEFAULT_FAVICON_URL}
+                    alt="Favicon 16px preview"
+                    className="h-4 w-4 object-contain rounded-xs"
+                  />
+                  <span className="text-[10px] text-muted-foreground">16px</span>
+                </div>
+                <div className="hidden sm:flex items-center gap-2 ml-2 pl-3 border-l border-border">
+                  <div className="flex items-center gap-2 rounded-t-lg bg-background border border-border px-3 py-1.5 shadow-2xs">
+                    <img
+                      src={header.favicon_url || DEFAULT_FAVICON_URL}
+                      alt="Tab preview"
+                      className="h-4 w-4 object-contain shrink-0"
+                    />
+                    <span className="text-xs font-medium text-foreground truncate max-w-[120px]">
+                      {header.store_name || DEFAULT_STORE_NAME}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => faviconFileRef.current?.click()}
+                  disabled={uploadingFavicon}
+                  className="gap-1.5"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  {uploadingFavicon ? "Uploading..." : header.favicon_url ? "Replace Favicon" : "Upload Favicon"}
+                </Button>
+                {header.favicon_url && header.favicon_url !== DEFAULT_FAVICON_URL && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setHeader({ ...header, favicon_url: DEFAULT_FAVICON_URL })}
+                    className="gap-1.5 text-destructive hover:text-destructive"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> Remove
+                  </Button>
+                )}
+                <input
+                  ref={faviconFileRef}
+                  type="file"
+                  accept="image/png,image/x-icon,image/vnd.microsoft.icon,image/svg+xml,image/webp,image/jpeg,.ico,.png,.svg"
+                  className="hidden"
+                  onChange={handleFaviconFile}
+                />
+              </div>
+            </div>
+
+            <Input
+              value={header.favicon_url}
+              onChange={(e) => setHeader({ ...header, favicon_url: e.target.value })}
+              placeholder="/favicon.svg or https://..."
+            />
+          </div>
         </div>
         <Button onClick={() => save("header_settings", header)}>Save Header Settings</Button>
       </Card>

@@ -8,9 +8,16 @@ import { toast } from "sonner";
 interface SingleImageUploadProps {
   image: string;
   onChange: (url: string) => void;
+  buttonLabel?: string;
+  placeholder?: string;
 }
 
-const SingleImageUpload = ({ image, onChange }: SingleImageUploadProps) => {
+const SingleImageUpload = ({
+  image,
+  onChange,
+  buttonLabel = "Upload Image",
+  placeholder = "Or paste image URL (https://...)",
+}: SingleImageUploadProps) => {
   const fileRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
 
@@ -35,7 +42,7 @@ const SingleImageUpload = ({ image, onChange }: SingleImageUploadProps) => {
       <div className="flex items-center gap-3">
         {image ? (
           <div className="relative h-20 w-32 rounded-lg border border-border overflow-hidden bg-muted shrink-0">
-            <img src={image} alt="Uploaded" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+            <img src={image} alt="Uploaded" referrerPolicy="no-referrer" className="w-full h-full object-contain" />
             <button
               type="button"
               onClick={() => onChange("")}
@@ -48,11 +55,11 @@ const SingleImageUpload = ({ image, onChange }: SingleImageUploadProps) => {
         ) : null}
         <Button type="button" variant="outline" size="sm" onClick={() => fileRef.current?.click()} disabled={uploading} className="gap-1.5">
           <Upload className="h-3.5 w-3.5" />
-          {uploading ? "Uploading..." : "Upload Image"}
+          {uploading ? "Uploading..." : buttonLabel}
         </Button>
         <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={handleFile} />
       </div>
-      <Input value={image} onChange={(e) => onChange(e.target.value)} placeholder="Or paste image URL (https://...)" />
+      <Input value={image} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} />
     </div>
   );
 };
