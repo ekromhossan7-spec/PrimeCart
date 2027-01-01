@@ -682,18 +682,22 @@ async function startServer() {
       if (!nextPhoneVerified) {
         if (rawPhone) {
           const normalized = normalizePhone(rawPhone);
-          if (normalized) {
-            const dup = await query(
-              "SELECT id FROM users WHERE phone_normalized = ? AND id != ?",
-              [normalized, req.authUser!.id]
-            );
-            if (dup.rows.length > 0) {
-              res.status(409).json({ error: "This mobile number is already linked to another account." });
-              return;
-            }
+          if (!normalized) {
+            res.status(400).json({ error: "Please enter a valid mobile number (e.g. 017XXXXXXXX or +88017XXXXXXXX)." });
+            return;
           }
+          const dup = await query(
+            "SELECT id FROM users WHERE phone_normalized = ? AND id != ?",
+            [normalized, req.authUser!.id]
+          );
+          if (dup.rows.length > 0) {
+            res.status(409).json({ error: "This mobile number is already linked to another account." });
+            return;
+          }
+          nextPhoneNormalized = normalized;
+        } else {
+          nextPhoneNormalized = null;
         }
-        nextPhoneNormalized = null;
       }
 
       await query(

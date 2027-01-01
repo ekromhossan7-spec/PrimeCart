@@ -434,12 +434,17 @@ export function registerAuthRoutes(router: WorkerRouter) {
     if (!nextPhoneVerified) {
       if (rawPhone) {
         const normalized = normalizePhone(rawPhone);
-        if (normalized) {
-          const dup = await queryDb(rc.env, "SELECT id FROM users WHERE phone_normalized = ? AND id != ?", [normalized, user.id]);
-          if (dup.rows.length > 0) return jsonResponse({ error: "This mobile number is already linked to another account." }, 409);
+        if (!normalized) {
+          return jsonResponse({ error: "Please enter a valid mobile number (e.g. 017XXXXXXXX or +88017XXXXXXXX)." }, 400);
         }
+        const dup = await queryDb(rc.env, "SELECT id FROM users WHERE phone_normalized = ? AND id != ?", [normalized, user.id]);
+        if (dup.rows.length > 0) {
+          return jsonResponse({ error: "This mobile number is already linked to another account." }, 409);
+        }
+        nextPhoneNormalized = normalized;
+      } else {
+        nextPhoneNormalized = null;
       }
-      nextPhoneNormalized = null;
     }
 
     await queryDb(

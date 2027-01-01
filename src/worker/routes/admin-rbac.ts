@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { jsonResponse } from "../../edge/auth.ts";
+import { getUserAccessEdge, jsonResponse, revokeAllUserSessionsEdge } from "../../edge/auth.ts";
 import { encryptSecretEdge, isEncryptionConfiguredEdge } from "../../edge/crypto.ts";
 import { slugifyLanding } from "../../lib/landingPages.ts";
 import {
@@ -21,9 +21,16 @@ import {
   requirePermission,
   toNum,
   type RouteContext,
+  type WorkerEnv,
   type WorkerRouter,
 } from "../env.ts";
-import { generateShortHex, hashPasswordWorker, normalizeIdentifier, publicEmail } from "../crypto-compat.ts";
+import {
+  generateShortHex,
+  hashPasswordWorker,
+  makePhoneOnlyEmailPlaceholder,
+  normalizeIdentifier,
+  publicEmail,
+} from "../crypto-compat.ts";
 import {
   getAdminTrackingSettingsEdge,
   getRawTrackingSettingsEdge,
@@ -58,10 +65,46 @@ const landingPageSchema = z.object({
   tracking: z.record(z.string(), z.unknown()).optional().default({}),
 });
 
+const createEmployeeSchema = z.object({
+  full_name: z.string().trim().min(1, "Full name is required.").max(120),
+  identifier: z.string().trim().min(3, "Enter a valid email address or mobile number.").max(200),
+  password: z.string().min(6, "Password must be at least 6 characters.").max(128),
+  role_ids: z.array(z.string().min(1)).default([]),
+});
+
+const updateEmployeeSchema = z.object({
+  full_name: z.string().trim().min(1).max(120).optional(),
+  password: z.string().min(6).max(128).optional(),
+  role_ids: z.array(z.string().min(1)).optional(),
+});
+
 function hasAllRequestedPermissions(user: { isAdmin: boolean; permissions: string[] } | null, requested: string[]): boolean {
   if (!user) return false;
   if (user.isAdmin) return true;
   return requested.every((p) => permissionGranted(user.permissions, user.isAdmin, p));
+}
+
+async function validateAssignableRoles(
+  env: WorkerEnv,
+  actor: { isAdmin: boolean; permissions: string[] } | null,
+  roleIds: string[]
+): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  const uniqueIds = Array.from(new Set(roleIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return { ok: true };
+  for (const rid of uniqueIds) {
+    const r = await queryDb(env, "SELECT id, name, permissions FROM custom_roles WHERE id = ?", [rid]);
+    const row = r.rows[0];
+    if (!row) return { ok: false, status: 400, error: "One or more selected roles do not exist." };
+    const perms = sanitizePermissions(parseJson<string[]>(row.permissions, []));
+    if (!hasAllRequestedPermissions(actor, perms)) {
+      return {
+        ok: false,
+        status: 403,
+        error: `You cannot assign the role "${String(row.name)}" because it includes permissions above your access level.`,
+      };
+    }
+  }
+  return { ok: true };
 }
 
 export function registerAdminRbacRoutes(router: WorkerRouter) {
@@ -159,18 +202,17 @@ export function registerAdminRbacRoutes(router: WorkerRouter) {
     const out = [];
     for (const row of r.rows) {
       const uid = String(row.id);
-      const [adminRes, crRes] = await Promise.all([
-        queryDb(rc.env, "SELECT role FROM user_roles WHERE user_id = ? AND role = 'admin'", [uid]),
-        queryDb(rc.env, "SELECT cr.id, cr.name FROM user_custom_roles ucr INNER JOIN custom_roles cr ON cr.id = ucr.role_id WHERE ucr.user_id = ?", [uid]),
-      ]);
+      const access = await getUserAccessEdge(rc.env, uid);
       out.push({
         id: uid,
         email: publicEmail(row.email),
         full_name: row.full_name ? String(row.full_name) : null,
         phone: row.phone ? String(row.phone) : null,
-        isAdmin: adminRes.rows.length > 0,
-        customRoles: crRes.rows.map((cr) => ({ id: String(cr.id), name: String(cr.name) })),
+        isAdmin: access.isAdmin,
+        customRoles: access.customRoles,
+        permissions_count: access.permissions.length,
         created_at: String(row.created_at),
+        updated_at: String(row.updated_at || row.created_at),
       });
     }
     return jsonResponse(out);
@@ -179,75 +221,175 @@ export function registerAdminRbacRoutes(router: WorkerRouter) {
   router.get("/api/admin/employees/lookup", async (rc: RouteContext) => {
     const guard = requireAnyPermission(rc, "employees.create", "employees.edit");
     if (guard instanceof Response) return guard;
-    const q = (rc.url.searchParams.get("q") || "").trim();
-    if (!q) return jsonResponse([]);
-    const normalized = normalizeIdentifier(q);
-    const r = normalized?.channel === "email"
-      ? await queryDb(rc.env, "SELECT id, email, full_name, phone FROM users WHERE email = ? LIMIT 5", [normalized.value])
-      : normalized?.channel === "phone"
-      ? await queryDb(rc.env, "SELECT id, email, full_name, phone FROM users WHERE phone_normalized = ? OR phone LIKE ? LIMIT 5", [normalized.value, `%${q}%`])
-      : await queryDb(rc.env, "SELECT id, email, full_name, phone FROM users WHERE LOWER(COALESCE(full_name,'')) LIKE LOWER(?) OR LOWER(email) LIKE LOWER(?) LIMIT 10", [`%${q}%`, `%${q}%`]);
-    return jsonResponse(r.rows.map((row) => ({ id: String(row.id), email: publicEmail(row.email), full_name: row.full_name ? String(row.full_name) : null, phone: row.phone ? String(row.phone) : null })));
+    const q = (rc.url.searchParams.get("q") || "").trim().toLowerCase();
+    if (q.length < 2) return jsonResponse([]);
+    const like = `%${q}%`;
+    const r = await queryDb(
+      rc.env,
+      `SELECT u.id, u.email, u.full_name, u.phone
+       FROM users u
+       LEFT JOIN user_roles ur ON ur.user_id = u.id AND ur.role = 'admin'
+       WHERE ur.user_id IS NULL
+         AND (LOWER(u.email) LIKE ? OR LOWER(COALESCE(u.phone, '')) LIKE ? OR LOWER(COALESCE(u.full_name, '')) LIKE ?)
+       LIMIT 10`,
+      [like, like, like]
+    );
+    return jsonResponse(
+      r.rows.map((row) => ({
+        id: String(row.id),
+        email: publicEmail(row.email),
+        full_name: row.full_name ? String(row.full_name) : null,
+        phone: row.phone ? String(row.phone) : null,
+      }))
+    );
   });
 
   router.post("/api/admin/employees", async (rc: RouteContext) => {
     const guard = requirePermission(rc, "employees.create");
     if (guard instanceof Response) return guard;
-    const b = await readJson(rc.request);
-    const roleIds: string[] = Array.isArray(b.role_ids) ? b.role_ids.map(String) : [];
+    const body = await readJson(rc.request);
+    const rawIdentifier = String(body?.identifier || body?.email || "").trim();
+    const parsed = createEmployeeSchema.safeParse({
+      full_name: body?.full_name,
+      identifier: rawIdentifier,
+      password: body?.password,
+      role_ids: Array.isArray(body?.role_ids) ? body.role_ids.map(String) : [],
+    });
+    if (!parsed.success) {
+      return jsonResponse({ error: parsed.error.issues[0]?.message || "Invalid employee details." }, 400);
+    }
+    const normalized = normalizeIdentifier(parsed.data.identifier);
+    if (!normalized) return jsonResponse({ error: "Enter a valid email address or mobile number." }, 400);
+
+    const roleCheck = await validateAssignableRoles(rc.env, rc.authUser, parsed.data.role_ids);
+    if (!roleCheck.ok) return jsonResponse({ error: roleCheck.error }, roleCheck.status);
+
+    const { channel, value } = normalized;
+    const existing =
+      channel === "email"
+        ? await queryDb(rc.env, "SELECT id FROM users WHERE email = ?", [value])
+        : await queryDb(rc.env, "SELECT id FROM users WHERE phone_normalized = ?", [value]);
+    if (existing.rows.length > 0) {
+      return jsonResponse(
+        {
+          error:
+            channel === "email"
+              ? "An account with this email already exists. Edit their role from the employee list or use another email."
+              : "An account with this mobile number already exists.",
+        },
+        409
+      );
+    }
+
+    const userId = newId();
     const now = nowIso();
-    let userId = b.existing_user_id ? String(b.existing_user_id) : "";
-    if (!userId) {
-      const email = String(b.email || "").trim().toLowerCase();
-      const fullName = String(b.full_name || "").trim();
-      const password = String(b.password || "");
-      if (!email || !fullName || password.length < 6) return jsonResponse({ error: "Name, email, and password (min 6 chars) are required." }, 400);
-      if ((await queryDb(rc.env, "SELECT id FROM users WHERE email = ?", [email])).rows.length > 0) {
-        return jsonResponse({ error: "An account with this email already exists." }, 409);
-      }
-      userId = newId();
-      const { hash, salt } = await hashPasswordWorker(password);
-      await queryDb(rc.env, "INSERT INTO users (id, email, password_hash, salt, full_name, phone, email_verified, phone_verified, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?)", [userId, email, hash, salt, fullName, b.phone || null, now, now]);
-      await queryDb(rc.env, "INSERT OR IGNORE INTO user_roles (id, user_id, role, created_at) VALUES (?, ?, 'user', ?)", [newId(), userId, now]);
-    }
-    if (b.isAdmin && rc.authUser?.isAdmin) {
-      await queryDb(rc.env, "INSERT OR IGNORE INTO user_roles (id, user_id, role, created_at) VALUES (?, ?, 'admin', ?)", [newId(), userId, now]);
-    }
-    for (const rid of roleIds) {
+    const { hash, salt } = await hashPasswordWorker(parsed.data.password);
+    const dbEmail = channel === "email" ? value : makePhoneOnlyEmailPlaceholder(value);
+    const dbPhone = channel === "phone" ? value : null;
+    const dbPhoneNormalized = channel === "phone" ? value : null;
+
+    await queryDb(
+      rc.env,
+      `INSERT INTO users (
+        id, email, password_hash, salt, full_name, phone, phone_normalized,
+        email_verified, phone_verified, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [userId, dbEmail, hash, salt, parsed.data.full_name, dbPhone, dbPhoneNormalized, channel === "email" ? 1 : 0, channel === "phone" ? 1 : 0, now, now]
+    );
+    await queryDb(rc.env, "INSERT OR IGNORE INTO user_roles (id, user_id, role, created_at) VALUES (?, ?, 'user', ?)", [newId(), userId, now]);
+    for (const rid of Array.from(new Set(parsed.data.role_ids))) {
       await queryDb(rc.env, "INSERT OR IGNORE INTO user_custom_roles (id, user_id, role_id, created_at) VALUES (?, ?, ?, ?)", [newId(), userId, rid, now]);
     }
-    return jsonResponse({ ok: true, id: userId }, 201);
+    const access = await getUserAccessEdge(rc.env, userId);
+    return jsonResponse(
+      {
+        id: userId,
+        email: channel === "email" ? value : null,
+        full_name: parsed.data.full_name,
+        phone: dbPhone,
+        isAdmin: access.isAdmin,
+        customRoles: access.customRoles,
+        permissions_count: access.permissions.length,
+        created_at: now,
+        updated_at: now,
+      },
+      201
+    );
   });
 
   router.put("/api/admin/employees/:id", async (rc: RouteContext) => {
     const guard = requirePermission(rc, "employees.edit");
     if (guard instanceof Response) return guard;
-    const id = rc.params.id;
-    const b = await readJson(rc.request);
-    const now = nowIso();
-    if (typeof b.full_name === "string" && b.full_name.trim()) {
-      await queryDb(rc.env, "UPDATE users SET full_name = ?, updated_at = ? WHERE id = ?", [b.full_name.trim().slice(0, 120), now, id]);
+    const targetId = rc.params.id;
+    const parsed = updateEmployeeSchema.safeParse(await readJson(rc.request));
+    if (!parsed.success) {
+      return jsonResponse({ error: parsed.error.issues[0]?.message || "Invalid employee update." }, 400);
     }
-    if (Array.isArray(b.role_ids)) {
-      await queryDb(rc.env, "DELETE FROM user_custom_roles WHERE user_id = ?", [id]);
-      for (const rid of b.role_ids.map(String)) {
-        await queryDb(rc.env, "INSERT OR IGNORE INTO user_custom_roles (id, user_id, role_id, created_at) VALUES (?, ?, ?, ?)", [newId(), id, rid, now]);
+
+    const userRow = (await queryDb(rc.env, "SELECT id FROM users WHERE id = ?", [targetId])).rows[0];
+    if (!userRow) return jsonResponse({ error: "Employee account not found." }, 404);
+
+    const targetAccess = await getUserAccessEdge(rc.env, targetId);
+    if (targetAccess.isAdmin && !rc.authUser?.isAdmin) {
+      return jsonResponse({ error: "Only the business owner can edit an administrator account." }, 403);
+    }
+    if (!rc.authUser?.isAdmin && !hasAllRequestedPermissions(rc.authUser, targetAccess.permissions)) {
+      return jsonResponse({ error: "You cannot modify an employee who has permissions above your own access level." }, 403);
+    }
+
+    if (parsed.data.role_ids !== undefined) {
+      if (!rc.authUser?.isAdmin && targetId === rc.authUser?.id) {
+        return jsonResponse({ error: "You cannot change your own role assignment." }, 403);
+      }
+      const roleCheck = await validateAssignableRoles(rc.env, rc.authUser, parsed.data.role_ids);
+      if (!roleCheck.ok) return jsonResponse({ error: roleCheck.error }, roleCheck.status);
+    }
+
+    const now = nowIso();
+    if (parsed.data.full_name !== undefined) {
+      await queryDb(rc.env, "UPDATE users SET full_name = ?, updated_at = ? WHERE id = ?", [parsed.data.full_name, now, targetId]);
+    }
+    if (parsed.data.password && parsed.data.password.length >= 6) {
+      const { hash, salt } = await hashPasswordWorker(parsed.data.password);
+      await queryDb(rc.env, "UPDATE users SET password_hash = ?, salt = ?, updated_at = ? WHERE id = ?", [hash, salt, now, targetId]);
+      await revokeAllUserSessionsEdge(rc.env, targetId);
+    }
+    if (parsed.data.role_ids !== undefined) {
+      await queryDb(rc.env, "DELETE FROM user_custom_roles WHERE user_id = ?", [targetId]);
+      for (const rid of Array.from(new Set(parsed.data.role_ids))) {
+        await queryDb(rc.env, "INSERT OR IGNORE INTO user_custom_roles (id, user_id, role_id, created_at) VALUES (?, ?, ?, ?)", [newId(), targetId, rid, now]);
       }
     }
-    if (rc.authUser?.isAdmin && typeof b.isAdmin === "boolean") {
-      if (b.isAdmin) await queryDb(rc.env, "INSERT OR IGNORE INTO user_roles (id, user_id, role, created_at) VALUES (?, ?, 'admin', ?)", [newId(), id, now]);
-      else if (id !== rc.authUser.id) await queryDb(rc.env, "DELETE FROM user_roles WHERE user_id = ? AND role = 'admin'", [id]);
-    }
-    return jsonResponse({ ok: true });
+
+    const nextAccess = await getUserAccessEdge(rc.env, targetId);
+    const updated = (await queryDb(rc.env, "SELECT id, email, full_name, phone, created_at, updated_at FROM users WHERE id = ?", [targetId])).rows[0];
+    return jsonResponse({
+      id: targetId,
+      email: publicEmail(updated?.email),
+      full_name: updated?.full_name ? String(updated.full_name) : null,
+      phone: updated?.phone ? String(updated.phone) : null,
+      isAdmin: nextAccess.isAdmin,
+      customRoles: nextAccess.customRoles,
+      permissions_count: nextAccess.permissions.length,
+      created_at: String(updated?.created_at || now),
+      updated_at: String(updated?.updated_at || now),
+    });
   });
 
   router.delete("/api/admin/employees/:id", async (rc: RouteContext) => {
     const guard = requirePermission(rc, "employees.delete");
     if (guard instanceof Response) return guard;
-    const id = rc.params.id;
-    if (id === rc.authUser?.id) return jsonResponse({ error: "You cannot remove your own access." }, 400);
-    await queryDb(rc.env, "DELETE FROM user_custom_roles WHERE user_id = ?", [id]);
-    if (rc.authUser?.isAdmin) await queryDb(rc.env, "DELETE FROM user_roles WHERE user_id = ? AND role = 'admin'", [id]);
+    const targetId = rc.params.id;
+    if (targetId === rc.authUser?.id) return jsonResponse({ error: "You cannot remove your own access." }, 400);
+    const targetAccess = await getUserAccessEdge(rc.env, targetId);
+    if (targetAccess.isAdmin) {
+      return jsonResponse({ error: "The business owner account cannot be removed." }, 403);
+    }
+    if (!rc.authUser?.isAdmin && !hasAllRequestedPermissions(rc.authUser, targetAccess.permissions)) {
+      return jsonResponse({ error: "You cannot remove an employee who has permissions above your own access level." }, 403);
+    }
+    await queryDb(rc.env, "DELETE FROM user_custom_roles WHERE user_id = ?", [targetId]);
+    await revokeAllUserSessionsEdge(rc.env, targetId);
     return jsonResponse({ ok: true });
   });
 

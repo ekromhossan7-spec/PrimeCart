@@ -41,7 +41,7 @@ export interface EdgeAuthUser {
 
 function publicEmail(raw: unknown): string | null {
   const email = typeof raw === "string" ? raw.trim() : "";
-  if (!email || email.endsWith("@phone.local")) return null;
+  if (!email || email.startsWith("__phone__:") || email.endsWith("@phone.local")) return null;
   return email;
 }
 
