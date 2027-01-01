@@ -31,15 +31,7 @@ import {
   type WorkerEnv,
   type WorkerRouter,
 } from "../env.ts";
-import { generateOtpCode, generateShortHex, maskIdentifier, normalizeIdentifier, publicEmail } from "../crypto-compat.ts";
-import {
-  buildMaskedOtpSettingsResponseEdge,
-  deliverOtpEdge,
-  mergeOtpSettingsEdge,
-  OTP_SETTINGS_KEY,
-  resolveOtpRuntimeConfigEdge,
-  type StoredOtpSettings,
-} from "../otp-edge.ts";
+import { generateShortHex, publicEmail } from "../crypto-compat.ts";
 import {
   DEFAULT_BASE_URLS,
   dispatchOrdersToProviderEdge,
@@ -51,29 +43,6 @@ import {
 } from "../delivery-edge.ts";
 
 const providerTypeSchema = z.enum(["steadfast", "pathao", "redx", "custom"]);
-
-const otpSettingsUpdateSchema = z.object({
-  ttl_seconds: z.number().int().min(60).max(1800),
-  resend_cooldown_seconds: z.number().int().min(15).max(300),
-  max_attempts: z.number().int().min(3).max(10),
-  max_resends: z.number().int().min(1).max(10),
-  email_provider: z.enum(["none", "resend", "webhook"]),
-  email_from: z.string().max(200).optional(),
-  email_webhook_url: z.string().max(500).optional(),
-  resend_api_key: z.string().max(500).optional(),
-  clear_resend_api_key: z.boolean().optional(),
-  email_webhook_key: z.string().max(500).optional(),
-  clear_email_webhook_key: z.boolean().optional(),
-  sms_provider: z.enum(["none", "twilio", "gateway"]),
-  twilio_account_sid: z.string().max(120).optional(),
-  twilio_from_number: z.string().max(40).optional(),
-  twilio_auth_token: z.string().max(500).optional(),
-  clear_twilio_auth_token: z.boolean().optional(),
-  sms_api_url: z.string().max(500).optional(),
-  sms_sender_id: z.string().max(60).optional(),
-  sms_api_key: z.string().max(500).optional(),
-  clear_sms_api_key: z.boolean().optional(),
-});
 
 function cleanExtraConfig(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
@@ -708,7 +677,7 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
     const guard = requireAnyPermission(rc, "settings.edit", "shipping.edit", "pages.edit");
     if (guard instanceof Response) return guard;
     const key = String(rc.params.key || "").trim();
-    if (!key || key === "payment_settings" || key === "moneyback_settings" || key === OTP_SETTINGS_KEY) {
+    if (!key || key === "payment_settings" || key === "moneyback_settings" || key === "otp_settings") {
       return jsonResponse({ error: "This setting is not supported." }, 400);
     }
     const shippingKeys = new Set(["shipping_rates", "free_delivery"]);
@@ -722,44 +691,6 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
       [key, JSON.stringify(body?.value ?? {}), nowIso()]
     );
     return jsonResponse({ ok: true, key });
-  });
-
-  router.get("/api/admin/otp-settings", async (rc: RouteContext) => {
-    const guard = requirePermission(rc, "settings.view");
-    if (guard instanceof Response) return guard;
-    const stored = await getSettingValue<StoredOtpSettings>(rc.env, OTP_SETTINGS_KEY, {});
-    return jsonResponse(await buildMaskedOtpSettingsResponseEdge(stored, rc.env));
-  });
-
-  router.put("/api/admin/otp-settings", async (rc: RouteContext) => {
-    const guard = requirePermission(rc, "settings.edit");
-    if (guard instanceof Response) return guard;
-    const parsed = otpSettingsUpdateSchema.safeParse(await readJson(rc.request));
-    if (!parsed.success) return jsonResponse({ error: parsed.error.issues[0]?.message || "Invalid OTP settings." }, 400);
-    const existing = await getSettingValue<StoredOtpSettings>(rc.env, OTP_SETTINGS_KEY, {});
-    const merged = await mergeOtpSettingsEdge(existing, parsed.data, rc.env);
-    await queryDb(
-      rc.env,
-      "INSERT INTO site_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-      [OTP_SETTINGS_KEY, JSON.stringify(merged), nowIso()]
-    );
-    return jsonResponse(await buildMaskedOtpSettingsResponseEdge(merged, rc.env));
-  });
-
-  router.post("/api/admin/otp-settings/test", async (rc: RouteContext) => {
-    const guard = requirePermission(rc, "settings.edit");
-    if (guard instanceof Response) return guard;
-    const body = await readJson(rc.request);
-    const channel = body?.channel === "phone" ? "phone" : body?.channel === "email" ? "email" : null;
-    const target = String(body?.target || "").trim();
-    if (!channel || !target) return jsonResponse({ error: "Select a delivery channel and enter a valid test recipient." }, 400);
-    const normalized = normalizeIdentifier(target, channel);
-    if (!normalized) return jsonResponse({ error: channel === "email" ? "Please enter a valid email address." : "Please enter a valid mobile number." }, 400);
-    const stored = await getSettingValue<StoredOtpSettings>(rc.env, OTP_SETTINGS_KEY, {});
-    const otpCfg = await resolveOtpRuntimeConfigEdge(stored, rc.env);
-    const delivery = await deliverOtpEdge(channel, normalized.value, "password_reset", generateOtpCode(), otpCfg.ttlSeconds, otpCfg);
-    if (!delivery.delivered) return jsonResponse({ error: delivery.error || "Test delivery failed." }, 502);
-    return jsonResponse({ ok: true, provider: delivery.provider, message: `Test ${channel === "email" ? "email" : "SMS"} sent via ${delivery.provider} to ${maskIdentifier(channel, normalized.value)}.` });
   });
 
   router.get("/api/admin/abandoned-checkouts", async (rc: RouteContext) => {

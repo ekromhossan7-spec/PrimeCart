@@ -35,14 +35,6 @@ export interface CloudflareEnv {
   STEADFAST_SECRET_KEY?: string;
   RESEND_API_KEY?: string;
   EMAIL_FROM?: string;
-  EMAIL_WEBHOOK_URL?: string;
-  EMAIL_WEBHOOK_KEY?: string;
-  TWILIO_ACCOUNT_SID?: string;
-  TWILIO_AUTH_TOKEN?: string;
-  TWILIO_FROM_NUMBER?: string;
-  SMS_API_URL?: string;
-  SMS_API_KEY?: string;
-  SMS_SENDER_ID?: string;
   UPLOADS_BUCKET?: R2BucketLike;
 }
 

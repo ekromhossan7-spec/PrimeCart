@@ -65,32 +65,20 @@ import {
   broadcastRoomUpdate,
 } from "./src/server/ws.ts";
 import {
-  OTP_TTL_SECONDS,
-  OTP_RESEND_COOLDOWN_SECONDS,
-  OTP_MAX_ATTEMPTS,
-  OTP_MAX_RESENDS,
-  OTP_MAX_SENDS_PER_HOUR,
   RESET_TOKEN_TTL_MINUTES,
+  makePhoneOnlyEmailPlaceholder,
+  normalizeEmail,
   normalizeIdentifier,
   normalizePhone,
-  maskIdentifier,
-  makePhoneOnlyEmailPlaceholder,
   publicEmail,
-  generateOtpCode,
-  hashOtpCode,
-  verifyOtpCode,
   extractClientIp,
   checkRateLimit,
-  type OtpChannel,
-} from "./src/server/otp.ts";
-import { deliverOtp, getOtpDeliveryStatus } from "./src/server/otpDelivery.ts";
+} from "./src/server/authHelpers.ts";
 import {
-  OTP_SETTINGS_KEY,
-  buildMaskedOtpSettingsResponse,
-  mergeOtpSettings,
-  resolveOtpRuntimeConfig,
-  type StoredOtpSettings,
-} from "./src/server/otpConfig.ts";
+  isEmailConfigured,
+  sendPasswordChangedEmail,
+  sendPasswordResetEmail,
+} from "./src/server/email.ts";
 import {
   getRawTrackingSettings,
   getPublicTrackingSettings,
@@ -149,30 +137,22 @@ async function getSettingValue<T>(key: string, fallback: T): Promise<T> {
   return parseJson<T>(row.value, fallback);
 }
 
-const registerOtpRequestSchema = z.object({
+const registerSchema = z.object({
   full_name: z.string().trim().min(1, "Full name is required.").max(120),
-  identifier: z.string().trim().min(3, "Enter a valid email or mobile number.").max(200),
-  channel: z.enum(["email", "phone"]).optional(),
+  email: z.string().trim().email("Please enter a valid email address.").max(200),
+  phone: z.string().trim().max(30).optional(),
   password: z.string().min(6, "Password must be at least 6 characters.").max(128),
+  confirm_password: z.string().max(128).optional(),
 });
 
-const otpVerifySchema = z.object({
-  challenge_id: z.string().uuid("Invalid verification session."),
-  otp: z.string().trim().regex(/^\d{6}$/, "Enter the 6-digit verification code."),
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().min(3, "Please enter your registered email address.").max(200),
 });
 
-const otpResendSchema = z.object({
-  challenge_id: z.string().uuid("Invalid verification session."),
-});
-
-const forgotRequestSchema = z.object({
-  identifier: z.string().trim().min(3, "Enter your registered email or mobile number.").max(200),
-  channel: z.enum(["email", "phone"]).optional(),
-});
-
-const resetWithTokenSchema = z.object({
-  reset_token: z.string().trim().min(16, "Invalid or expired reset session.").max(256),
+const resetPasswordSchema = z.object({
+  token: z.string().trim().min(16, "Reset link is invalid or incomplete.").max(256),
   password: z.string().min(6, "Password must be at least 6 characters.").max(128),
+  confirm_password: z.string().max(128).optional(),
 });
 
 const loginSchema = z.object({
@@ -269,33 +249,56 @@ async function startServer() {
   // ==================== AUTH ROUTES ====================
 
   async function pruneExpiredAuthRows() {
-    const now = nowIso();
     try {
-      await query("DELETE FROM otp_challenges WHERE expires_at < ? AND consumed_at IS NULL", [
-        new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
-      ]);
-      await query("DELETE FROM password_resets WHERE expires_at < ?", [now]);
+      await query("DELETE FROM password_resets WHERE expires_at < ?", [nowIso()]);
     } catch {
       // non-fatal background cleanup
     }
   }
 
-  async function countRecentOtpSends(identifier: string, purpose: "register" | "password_reset"): Promise<number> {
-    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
-    const res = await query(
-      "SELECT COUNT(*) as cnt FROM otp_challenges WHERE identifier = ? AND purpose = ? AND created_at >= ?",
-      [identifier, purpose, oneHourAgo]
-    );
-    return toNum(res.rows[0]?.cnt, 0);
+  function resolvePublicOrigin(req: Request): string {
+    const envAppUrl = (process.env.APP_URL || "").trim();
+    if (envAppUrl) {
+      try {
+        const parsed = new URL(envAppUrl);
+        if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+          return parsed.origin;
+        }
+      } catch {
+        // fall through to validated host header
+      }
+    }
+    const rawHostHeader = String(req.headers["x-forwarded-host"] || req.get("host") || "").split(",")[0]?.trim() || "";
+    const hostOk = /^[a-zA-Z0-9.-]+(:\d+)?$/.test(rawHostHeader);
+    if (hostOk) {
+      const bareHost = rawHostHeader.split(":")[0]?.toLowerCase() || "";
+      const isLocal = bareHost === "localhost" || bareHost === "127.0.0.1";
+      const proto = isLocal
+        ? String(req.headers["x-forwarded-proto"] || req.protocol || "http").split(",")[0]?.trim() === "https"
+          ? "https"
+          : "http"
+        : "https";
+      return `${proto}://${rawHostHeader}`;
+    }
+    return `http://localhost:${PORT}`;
   }
 
-  async function findLastOtpSentAt(identifier: string, purpose: "register" | "password_reset"): Promise<number> {
-    const res = await query(
-      "SELECT last_sent_at FROM otp_challenges WHERE identifier = ? AND purpose = ? ORDER BY last_sent_at DESC LIMIT 1",
-      [identifier, purpose]
-    );
-    const val = res.rows[0]?.last_sent_at;
-    return val ? new Date(String(val)).getTime() : 0;
+  async function loadEmailBranding(origin: string) {
+    const [header, theme, footer] = await Promise.all([
+      getSettingValue<Record<string, unknown>>("header_settings", {}),
+      getSettingValue<Record<string, unknown>>("theme_settings", {}),
+      getSettingValue<Record<string, unknown>>("footer_settings", {}),
+    ]);
+    const rawLogo = typeof header?.logo_url === "string" ? header.logo_url.trim() : "";
+    const logoUrl = rawLogo.startsWith("/") ? `${origin}${rawLogo}` : rawLogo;
+    const brandName =
+      typeof header?.brand_name === "string" && header.brand_name.trim() ? header.brand_name.trim() : "Prime Cart";
+    const primaryColor = typeof theme?.primary_color === "string" ? theme.primary_color.trim() : "#700151";
+    const supportEmail =
+      (typeof footer?.contact_email === "string" && footer.contact_email.trim()) ||
+      (typeof footer?.email === "string" && footer.email.trim()) ||
+      "";
+    return { logoUrl, brandName, primaryColor, supportEmail };
   }
 
   function formatAuthUserPayload(
@@ -314,400 +317,99 @@ async function startServer() {
     };
   }
 
-  async function loadStoredOtpSettings(): Promise<StoredOtpSettings> {
-    return getSettingValue<StoredOtpSettings>(OTP_SETTINGS_KEY, {});
-  }
-
-  async function loadOtpConfig() {
-    return resolveOtpRuntimeConfig(await loadStoredOtpSettings());
-  }
-
   app.get("/api/auth/setup-status", async (_req: Request, res: Response) => {
     try {
-      const [r, otpCfg] = await Promise.all([
-        query("SELECT COUNT(*) as cnt FROM user_roles WHERE role = 'admin'"),
-        loadOtpConfig(),
-      ]);
+      const r = await query("SELECT COUNT(*) as cnt FROM user_roles WHERE role = 'admin'");
       const count = toNum(r.rows[0]?.cnt, 0);
-      res.json({ hasAdmin: count > 0, delivery: getOtpDeliveryStatus(otpCfg) });
+      res.json({
+        hasAdmin: count > 0,
+        adminEmailConfigured: Boolean((process.env.ADMIN_EMAIL || "").trim()),
+        emailConfigured: isEmailConfigured(),
+      });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : "Failed to check setup status." });
     }
   });
 
-  // Disabled direct unverified registration so OTP verification cannot be bypassed
-  app.post("/api/auth/register", (_req: Request, res: Response) => {
-    res.status(400).json({
-      error: "OTP verification is required to complete registration. Please request a verification code first.",
-    });
-  });
-
-  app.post("/api/auth/register/request-otp", async (req: Request, res: Response) => {
+  app.post("/api/auth/register", async (req: Request, res: Response) => {
     try {
       const ip = extractClientIp(req.headers, req.ip);
-      const ipLimit = checkRateLimit(`otp-send:${ip}`, 20, 15 * 60 * 1000);
-      if (!ipLimit.allowed) {
-        res.status(429).json({
-          error: `Too many verification requests. Please wait ${ipLimit.retryAfterSeconds} seconds and try again.`,
-        });
+      if (!checkRateLimit(`register:${ip}`, 15, 15 * 60 * 1000).allowed) {
+        res.status(429).json({ error: "Too many registration attempts. Please try again later." });
         return;
       }
 
-      const parsed = registerOtpRequestSchema.safeParse(req.body);
+      const parsed = registerSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid registration details." });
         return;
       }
 
-      const normalized = normalizeIdentifier(parsed.data.identifier, parsed.data.channel);
-      if (!normalized) {
-        res.status(400).json({
-          error:
-            parsed.data.channel === "phone"
-              ? "Please enter a valid mobile number (e.g. 017XXXXXXXX or +88017XXXXXXXX)."
-              : parsed.data.channel === "email"
-              ? "Please enter a valid email address."
-              : "Please enter a valid email address or mobile number.",
-        });
+      const email = normalizeEmail(parsed.data.email);
+      if (!email) {
+        res.status(400).json({ error: "Please enter a valid email address." });
         return;
       }
 
-      const { channel, value } = normalized;
-      const existing =
-        channel === "email"
-          ? await query("SELECT id FROM users WHERE email = ?", [value])
-          : await query("SELECT id FROM users WHERE phone_normalized = ?", [value]);
-      if (existing.rows.length > 0) {
-        res.status(409).json({
-          error:
-            channel === "email"
-              ? "An account with this email address already exists."
-              : "An account with this mobile number already exists.",
-        });
+      if (parsed.data.confirm_password !== undefined && parsed.data.confirm_password !== parsed.data.password) {
+        res.status(400).json({ error: "Password and confirm password do not match." });
         return;
       }
 
-      // Enforce per-identifier cooldown & hourly cap
-      const otpCfg = await loadOtpConfig();
-      const lastSentMs = await findLastOtpSentAt(value, "register");
-      const elapsedSec = Math.floor((Date.now() - lastSentMs) / 1000);
-      if (lastSentMs > 0 && elapsedSec < otpCfg.resendCooldownSeconds) {
-        const waitSec = otpCfg.resendCooldownSeconds - elapsedSec;
-        res.status(429).json({
-          error: `Please wait ${waitSec} seconds before requesting another verification code.`,
-          retryAfterSeconds: waitSec,
-        });
-        return;
+      const rawPhone = (parsed.data.phone || "").trim();
+      let phoneNormalized: string | null = null;
+      if (rawPhone) {
+        phoneNormalized = normalizePhone(rawPhone);
+        if (!phoneNormalized) {
+          res.status(400).json({ error: "Please enter a valid mobile number (e.g. 017XXXXXXXX or +88017XXXXXXXX)." });
+          return;
+        }
+        const dupPhone = await query("SELECT id FROM users WHERE phone_normalized = ?", [phoneNormalized]);
+        if (dupPhone.rows.length > 0) {
+          res.status(409).json({ error: "An account with this mobile number already exists. Please sign in instead." });
+          return;
+        }
       }
-      const recentCount = await countRecentOtpSends(value, "register");
-      if (recentCount >= OTP_MAX_SENDS_PER_HOUR) {
-        res.status(429).json({
-          error: "Too many verification codes requested for this contact. Please try again later.",
-        });
+
+      const existingEmail = await query("SELECT id FROM users WHERE email = ?", [email]);
+      if (existingEmail.rows.length > 0) {
+        res.status(409).json({ error: "An account with this email already exists. Please sign in or reset your password." });
         return;
       }
 
-      // Verify delivery channel is configured before creating challenge
-      const deliveryStatus = getOtpDeliveryStatus(otpCfg);
-      if (!deliveryStatus[channel]) {
-        res.status(503).json({
-          error:
-            channel === "email"
-              ? "Email verification is not configured yet. Please configure it in Admin → OTP & Recovery Settings (or server Secrets)."
-              : "SMS verification is not configured yet. Please configure it in Admin → OTP & Recovery Settings (or server Secrets).",
-        });
-        return;
-      }
-
-      const code = generateOtpCode();
-      const codeHash = hashOtpCode(code);
-      const { hash: passwordHash, salt: passwordSalt } = hashPassword(parsed.data.password);
-      const challengeId = newId();
+      const { hash, salt } = hashPassword(parsed.data.password);
       const now = nowIso();
-      const expiresAt = new Date(Date.now() + otpCfg.ttlSeconds * 1000).toISOString();
-
-      const delivery = await deliverOtp(channel, value, "register", code, otpCfg.ttlSeconds, otpCfg);
-      if (!delivery.delivered) {
-        res.status(502).json({ error: delivery.error || "Could not send verification code. Please try again." });
-        return;
-      }
-
-      // Invalidate any prior unconsumed registration OTPs for the same identifier
-      await query(
-        "UPDATE otp_challenges SET consumed_at = ? WHERE identifier = ? AND purpose = 'register' AND consumed_at IS NULL",
-        [now, value]
-      );
-
-      await query(
-        `INSERT INTO otp_challenges (
-          id, purpose, channel, identifier, user_id, full_name, password_hash, password_salt,
-          code_hash, attempts, max_attempts, resend_count, max_resends, last_sent_at, expires_at, created_at
-        ) VALUES (?, 'register', ?, ?, NULL, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`,
-        [
-          challengeId,
-          channel,
-          value,
-          parsed.data.full_name,
-          passwordHash,
-          passwordSalt,
-          codeHash,
-          otpCfg.maxAttempts,
-          otpCfg.maxResends,
-          now,
-          expiresAt,
-          now,
-        ]
-      );
-
-      void pruneExpiredAuthRows();
-
-      res.status(200).json({
-        challengeId,
-        channel,
-        maskedIdentifier: maskIdentifier(channel, value),
-        expiresInSeconds: otpCfg.ttlSeconds,
-        resendCooldownSeconds: otpCfg.resendCooldownSeconds,
-        message:
-          channel === "email"
-            ? "A 6-digit verification code has been sent to your email."
-            : "A 6-digit verification code has been sent to your mobile number.",
-      });
-    } catch (err) {
-      console.error("Register OTP request error:", err);
-      res.status(500).json({ error: "Could not start account verification." });
-    }
-  });
-
-  app.post("/api/auth/register/resend-otp", async (req: Request, res: Response) => {
-    try {
-      const ip = extractClientIp(req.headers, req.ip);
-      const ipLimit = checkRateLimit(`otp-send:${ip}`, 20, 15 * 60 * 1000);
-      if (!ipLimit.allowed) {
-        res.status(429).json({
-          error: `Too many requests. Please wait ${ipLimit.retryAfterSeconds} seconds and try again.`,
-        });
-        return;
-      }
-
-      const parsed = otpResendSchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: "Invalid verification session." });
-        return;
-      }
-
-      const found = await query(
-        "SELECT * FROM otp_challenges WHERE id = ? AND purpose = 'register'",
-        [parsed.data.challenge_id]
-      );
-      const row = found.rows[0];
-      if (!row || row.consumed_at || row.verified_at) {
-        res.status(400).json({ error: "This verification session has expired. Please start registration again." });
-        return;
-      }
-
-      const otpCfg = await loadOtpConfig();
-      const resendCount = toNum(row.resend_count, 0);
-      const maxResends = toNum(row.max_resends, otpCfg.maxResends);
-      if (resendCount >= maxResends) {
-        res.status(429).json({ error: "Maximum resend limit reached. Please start registration again." });
-        return;
-      }
-
-      const lastSentMs = new Date(String(row.last_sent_at)).getTime();
-      const elapsedSec = Math.floor((Date.now() - lastSentMs) / 1000);
-      if (elapsedSec < otpCfg.resendCooldownSeconds) {
-        const waitSec = otpCfg.resendCooldownSeconds - elapsedSec;
-        res.status(429).json({
-          error: `Please wait ${waitSec} seconds before resending the code.`,
-          retryAfterSeconds: waitSec,
-        });
-        return;
-      }
-
-      const channel = String(row.channel) as OtpChannel;
-      const identifier = String(row.identifier);
-      const code = generateOtpCode();
-      const codeHash = hashOtpCode(code);
-      const now = nowIso();
-      const expiresAt = new Date(Date.now() + otpCfg.ttlSeconds * 1000).toISOString();
-
-      const delivery = await deliverOtp(channel, identifier, "register", code, otpCfg.ttlSeconds, otpCfg);
-      if (!delivery.delivered) {
-        res.status(502).json({ error: delivery.error || "Could not resend verification code." });
-        return;
-      }
-
-      await query(
-        `UPDATE otp_challenges
-         SET code_hash = ?, attempts = 0, resend_count = resend_count + 1, last_sent_at = ?, expires_at = ?
-         WHERE id = ? AND consumed_at IS NULL AND verified_at IS NULL`,
-        [codeHash, now, expiresAt, parsed.data.challenge_id]
-      );
-
-      res.json({
-        challengeId: parsed.data.challenge_id,
-        channel,
-        maskedIdentifier: maskIdentifier(channel, identifier),
-        expiresInSeconds: otpCfg.ttlSeconds,
-        resendCooldownSeconds: otpCfg.resendCooldownSeconds,
-        message: "A new verification code has been sent.",
-      });
-    } catch (err) {
-      console.error("Register OTP resend error:", err);
-      res.status(500).json({ error: "Could not resend verification code." });
-    }
-  });
-
-  app.post("/api/auth/register/verify-otp", async (req: Request, res: Response) => {
-    try {
-      const ip = extractClientIp(req.headers, req.ip);
-      const ipLimit = checkRateLimit(`otp-verify:${ip}`, 30, 15 * 60 * 1000);
-      if (!ipLimit.allowed) {
-        res.status(429).json({ error: "Too many verification attempts. Please try again later." });
-        return;
-      }
-
-      const parsed = otpVerifySchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid verification code." });
-        return;
-      }
-
-      const found = await query(
-        "SELECT * FROM otp_challenges WHERE id = ? AND purpose = 'register'",
-        [parsed.data.challenge_id]
-      );
-      const row = found.rows[0];
-      if (!row || row.consumed_at || row.verified_at) {
-        res.status(400).json({ error: "Verification code is invalid or already used. Please request a new one." });
-        return;
-      }
-
-      if (new Date(String(row.expires_at)).getTime() <= Date.now()) {
-        res.status(400).json({ error: "Verification code has expired. Please request a new code." });
-        return;
-      }
-
-      const attempts = toNum(row.attempts, 0);
-      const maxAttempts = toNum(row.max_attempts, OTP_MAX_ATTEMPTS);
-      if (attempts >= maxAttempts) {
-        res.status(429).json({ error: "Too many invalid attempts. Please start registration again." });
-        return;
-      }
-
-      // Increment attempt counter before comparing to prevent parallel brute-force races
-      const incRes = await query(
-        `UPDATE otp_challenges SET attempts = attempts + 1
-         WHERE id = ? AND consumed_at IS NULL AND verified_at IS NULL AND attempts < max_attempts`,
-        [parsed.data.challenge_id]
-      );
-      if (incRes.rowsAffected === 0) {
-        res.status(429).json({ error: "Verification attempt limit reached or code already used." });
-        return;
-      }
-
-      const isValid = verifyOtpCode(parsed.data.otp, String(row.code_hash));
-      if (!isValid) {
-        const remaining = Math.max(0, maxAttempts - (attempts + 1));
-        res.status(400).json({
-          error:
-            remaining > 0
-              ? `Incorrect verification code. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.`
-              : "Too many incorrect attempts. Please request a new verification code.",
-          attemptsRemaining: remaining,
-        });
-        return;
-      }
-
-      const now = nowIso();
-      // Atomically mark OTP single-use consumed
-      const consumeRes = await query(
-        `UPDATE otp_challenges SET verified_at = ?, consumed_at = ?
-         WHERE id = ? AND consumed_at IS NULL AND verified_at IS NULL`,
-        [now, now, parsed.data.challenge_id]
-      );
-      if (consumeRes.rowsAffected === 0) {
-        res.status(400).json({ error: "Verification code was already used." });
-        return;
-      }
-
-      const channel = String(row.channel) as OtpChannel;
-      const identifier = String(row.identifier);
-      const fullName = String(row.full_name || "Customer");
-      const passwordHash = String(row.password_hash || "");
-      const passwordSalt = String(row.password_salt || "");
-
-      if (!passwordHash || !passwordSalt) {
-        res.status(400).json({ error: "Registration session is incomplete. Please register again." });
-        return;
-      }
-
-      // Double-check uniqueness right before inserting
-      const dup =
-        channel === "email"
-          ? await query("SELECT id FROM users WHERE email = ?", [identifier])
-          : await query("SELECT id FROM users WHERE phone_normalized = ?", [identifier]);
-      if (dup.rows.length > 0) {
-        res.status(409).json({
-          error:
-            channel === "email"
-              ? "An account with this email address already exists."
-              : "An account with this mobile number already exists.",
-        });
-        return;
-      }
-
       const userId = newId();
-      const dbEmail = channel === "email" ? identifier : makePhoneOnlyEmailPlaceholder(identifier);
-      const dbPhone = channel === "phone" ? identifier : null;
-      const dbPhoneNormalized = channel === "phone" ? identifier : null;
-      const emailVerified = channel === "email" ? 1 : 0;
-      const phoneVerified = channel === "phone" ? 1 : 0;
 
       await query(
-        `INSERT INTO users (
-          id, email, password_hash, salt, full_name, phone, phone_normalized,
-          email_verified, phone_verified, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          userId,
-          dbEmail,
-          passwordHash,
-          passwordSalt,
-          fullName,
-          dbPhone,
-          dbPhoneNormalized,
-          emailVerified,
-          phoneVerified,
-          now,
-          now,
-        ]
+        `INSERT INTO users (id, email, password_hash, salt, full_name, phone, phone_normalized, email_verified, phone_verified, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+        [userId, email, hash, salt, parsed.data.full_name, rawPhone || null, phoneNormalized, now, now]
       );
 
-      // Grant admin role ONLY if matching verified ADMIN_EMAIL or if no admin exists yet
-      const configuredAdmin = process.env.ADMIN_EMAIL?.trim().toLowerCase();
-      const adminCountRes = await query("SELECT COUNT(*) as cnt FROM user_roles WHERE role = 'admin'");
-      const hasAdmin = toNum(adminCountRes.rows[0]?.cnt, 0) > 0;
-      const shouldBeAdmin = (channel === "email" && configuredAdmin && identifier === configuredAdmin) || !hasAdmin;
+      const adminEmail = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+      const existingAdmin = await query("SELECT COUNT(*) as cnt FROM user_roles WHERE role = 'admin'");
+      const roleToAssign = toNum(existingAdmin.rows[0]?.cnt, 0) === 0 || (adminEmail && email === adminEmail) ? "admin" : "user";
+      await query("INSERT OR IGNORE INTO user_roles (id, user_id, role, created_at) VALUES (?, ?, ?, ?)", [
+        newId(),
+        userId,
+        roleToAssign,
+        now,
+      ]);
 
-      await query(
-        "INSERT OR IGNORE INTO user_roles (id, user_id, role, created_at) VALUES (?, ?, ?, ?)",
-        [newId(), userId, shouldBeAdmin ? "admin" : "user", now]
-      );
-
-      const session = await createSession(userId);
+      const { token, expiresAt } = await createSession(userId);
       const access = await getUserAccess(userId);
       res.status(201).json({
-        token: session.token,
-        expiresAt: session.expiresAt,
+        token,
+        expiresAt,
         user: {
           id: userId,
-          email: channel === "email" ? identifier : null,
-          full_name: fullName,
-          phone: dbPhone,
+          email,
+          full_name: parsed.data.full_name,
+          phone: rawPhone || null,
           avatar_url: null,
-          email_verified: emailVerified === 1,
-          phone_verified: phoneVerified === 1,
+          email_verified: false,
+          phone_verified: false,
           ...access,
         },
       });
@@ -717,7 +419,7 @@ async function startServer() {
         res.status(409).json({ error: "An account with this email or mobile number already exists." });
         return;
       }
-      console.error("Register OTP verify error:", err);
+      console.error("Register error:", err);
       res.status(500).json({ error: "Could not complete registration." });
     }
   });
@@ -785,17 +487,10 @@ async function startServer() {
     res.json({ user: req.authUser || null });
   });
 
-  // Legacy endpoint kept safe (does not reveal accounts or bypass OTP)
-  app.post("/api/auth/forgot-password", async (_req: Request, res: Response) => {
-    res.json({
-      message: "Please use the Forgot Password OTP verification flow to reset your password.",
-    });
-  });
-
-  app.post("/api/auth/forgot-password/request-otp", async (req: Request, res: Response) => {
+  app.post("/api/auth/forgot-password", async (req: Request, res: Response) => {
     try {
       const ip = extractClientIp(req.headers, req.ip);
-      const ipLimit = checkRateLimit(`otp-reset-send:${ip}`, 20, 15 * 60 * 1000);
+      const ipLimit = checkRateLimit(`forgot-ip:${ip}`, 10, 15 * 60 * 1000);
       if (!ipLimit.allowed) {
         res.status(429).json({
           error: `Too many password reset requests. Please wait ${ipLimit.retryAfterSeconds} seconds and try again.`,
@@ -803,365 +498,143 @@ async function startServer() {
         return;
       }
 
-      const parsed = forgotRequestSchema.safeParse(req.body);
+      const parsed = forgotPasswordSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || "Enter your registered email or mobile number." });
+        res.status(400).json({ error: parsed.error.issues[0]?.message || "Please enter a valid email address." });
         return;
       }
 
-      const normalized = normalizeIdentifier(parsed.data.identifier, parsed.data.channel);
-      if (!normalized) {
-        res.status(400).json({
-          error:
-            parsed.data.channel === "phone"
-              ? "Please enter a valid mobile number (e.g. 017XXXXXXXX or +88017XXXXXXXX)."
-              : parsed.data.channel === "email"
-              ? "Please enter a valid email address."
-              : "Please enter a valid email address or mobile number.",
-        });
+      const email = normalizeEmail(parsed.data.email);
+      if (!email) {
+        res.status(400).json({ error: "Please enter a valid email address." });
         return;
       }
 
-      const { channel, value } = normalized;
-
-      const otpCfg = await loadOtpConfig();
-      const lastSentMs = await findLastOtpSentAt(value, "password_reset");
-      const elapsedSec = Math.floor((Date.now() - lastSentMs) / 1000);
-      if (lastSentMs > 0 && elapsedSec < otpCfg.resendCooldownSeconds) {
-        const waitSec = otpCfg.resendCooldownSeconds - elapsedSec;
+      const emailLimit = checkRateLimit(`forgot-email:${email}`, 5, 15 * 60 * 1000);
+      if (!emailLimit.allowed) {
         res.status(429).json({
-          error: `Please wait ${waitSec} seconds before requesting another reset code.`,
-          retryAfterSeconds: waitSec,
+          error: `Too many password reset requests for this email. Please wait ${emailLimit.retryAfterSeconds} seconds and try again.`,
         });
         return;
       }
 
-      const recentCount = await countRecentOtpSends(value, "password_reset");
-      if (recentCount >= OTP_MAX_SENDS_PER_HOUR) {
-        res.status(429).json({
-          error: "Too many reset codes requested. Please try again later.",
-        });
-        return;
-      }
-
-      const deliveryStatus = getOtpDeliveryStatus(otpCfg);
-      if (!deliveryStatus[channel]) {
+      if (!isEmailConfigured()) {
         res.status(503).json({
-          error:
-            channel === "email"
-              ? "Email OTP delivery is not configured yet. Please configure it in Admin → OTP & Recovery Settings (or server Secrets)."
-              : "SMS OTP delivery is not configured yet. Please configure it in Admin → OTP & Recovery Settings (or server Secrets).",
+          error: "Password reset email service is not configured yet. Please contact the store administrator.",
         });
         return;
       }
 
-      const found =
-        channel === "email"
-          ? await query("SELECT id FROM users WHERE email = ?", [value])
-          : await query("SELECT id FROM users WHERE phone_normalized = ?", [value]);
+      const found = await query("SELECT id, email FROM users WHERE email = ?", [email]);
       const userRow = found.rows[0];
+      const recipientEmail = userRow ? publicEmail(userRow.email) : null;
 
-      const challengeId = newId();
-      const now = nowIso();
-      const expiresAt = new Date(Date.now() + otpCfg.ttlSeconds * 1000).toISOString();
+      if (userRow && recipientEmail) {
+        const rawToken = crypto.randomBytes(32).toString("hex");
+        const tokenHash = hashToken(rawToken);
+        const now = nowIso();
+        const expiresAt = new Date(Date.now() + RESET_TOKEN_TTL_MINUTES * 60 * 1000).toISOString();
 
-      if (userRow) {
-        const code = generateOtpCode();
-        const codeHash = hashOtpCode(code);
-        const delivery = await deliverOtp(channel, value, "password_reset", code, otpCfg.ttlSeconds, otpCfg);
-        if (!delivery.delivered) {
-          res.status(502).json({ error: delivery.error || "Could not send reset code. Please try again." });
-          return;
+        await query("DELETE FROM password_resets WHERE user_id = ? OR expires_at < ?", [String(userRow.id), now]);
+        await query(
+          "INSERT INTO password_resets (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+          [tokenHash, String(userRow.id), expiresAt, now]
+        );
+
+        const origin = resolvePublicOrigin(req);
+        const resetUrl = `${origin}/reset-password?token=${encodeURIComponent(rawToken)}`;
+        const branding = await loadEmailBranding(origin);
+
+        const sendResult = await sendPasswordResetEmail({
+          to: recipientEmail,
+          resetUrl,
+          expiresMinutes: RESET_TOKEN_TTL_MINUTES,
+          logoUrl: branding.logoUrl,
+          brandName: branding.brandName,
+          primaryColor: branding.primaryColor,
+        });
+
+        if (!sendResult.sent) {
+          await query("DELETE FROM password_resets WHERE token_hash = ?", [tokenHash]);
         }
-        await query(
-          "UPDATE otp_challenges SET consumed_at = ? WHERE identifier = ? AND purpose = 'password_reset' AND consumed_at IS NULL",
-          [now, value]
-        );
-        await query(
-          `INSERT INTO otp_challenges (
-            id, purpose, channel, identifier, user_id, code_hash,
-            attempts, max_attempts, resend_count, max_resends, last_sent_at, expires_at, created_at
-          ) VALUES (?, 'password_reset', ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`,
-          [
-            challengeId,
-            channel,
-            value,
-            String(userRow.id),
-            codeHash,
-            otpCfg.maxAttempts,
-            otpCfg.maxResends,
-            now,
-            expiresAt,
-            now,
-          ]
-        );
-      } else {
-        // Insert an unmatchable decoy challenge so non-existent accounts return the exact same response shape (anti-enumeration)
-        const decoyHash = hashOtpCode(crypto.randomBytes(24).toString("hex"));
-        await query(
-          `INSERT INTO otp_challenges (
-            id, purpose, channel, identifier, user_id, code_hash,
-            attempts, max_attempts, resend_count, max_resends, last_sent_at, expires_at, created_at
-          ) VALUES (?, 'password_reset', ?, ?, NULL, ?, 0, ?, 0, ?, ?, ?, ?)`,
-          [
-            challengeId,
-            channel,
-            value,
-            decoyHash,
-            otpCfg.maxAttempts,
-            otpCfg.maxResends,
-            now,
-            expiresAt,
-            now,
-          ]
-        );
       }
 
       void pruneExpiredAuthRows();
 
       res.json({
-        challengeId,
-        channel,
-        maskedIdentifier: maskIdentifier(channel, value),
-        expiresInSeconds: otpCfg.ttlSeconds,
-        resendCooldownSeconds: otpCfg.resendCooldownSeconds,
-        message:
-          channel === "email"
-            ? "If an account exists for that email address, a 6-digit reset code has been sent."
-            : "If an account exists for that mobile number, a 6-digit reset code has been sent.",
+        ok: true,
+        message: "If an account exists for that email address, we've sent a password reset link. It expires in 30 minutes.",
       });
     } catch (err) {
-      console.error("Forgot password OTP request error:", err);
+      console.error("Forgot password error:", err);
       res.status(500).json({ error: "Could not process password reset request." });
-    }
-  });
-
-  app.post("/api/auth/forgot-password/resend-otp", async (req: Request, res: Response) => {
-    try {
-      const ip = extractClientIp(req.headers, req.ip);
-      const ipLimit = checkRateLimit(`otp-reset-send:${ip}`, 20, 15 * 60 * 1000);
-      if (!ipLimit.allowed) {
-        res.status(429).json({
-          error: `Too many requests. Please wait ${ipLimit.retryAfterSeconds} seconds and try again.`,
-        });
-        return;
-      }
-
-      const parsed = otpResendSchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: "Invalid verification session." });
-        return;
-      }
-
-      const found = await query(
-        "SELECT * FROM otp_challenges WHERE id = ? AND purpose = 'password_reset'",
-        [parsed.data.challenge_id]
-      );
-      const row = found.rows[0];
-      if (!row || row.consumed_at || row.verified_at) {
-        res.status(400).json({ error: "This reset session has expired. Please start again." });
-        return;
-      }
-
-      const otpCfg = await loadOtpConfig();
-      const resendCount = toNum(row.resend_count, 0);
-      const maxResends = toNum(row.max_resends, otpCfg.maxResends);
-      if (resendCount >= maxResends) {
-        res.status(429).json({ error: "Maximum resend limit reached. Please start again." });
-        return;
-      }
-
-      const lastSentMs = new Date(String(row.last_sent_at)).getTime();
-      const elapsedSec = Math.floor((Date.now() - lastSentMs) / 1000);
-      if (elapsedSec < otpCfg.resendCooldownSeconds) {
-        const waitSec = otpCfg.resendCooldownSeconds - elapsedSec;
-        res.status(429).json({
-          error: `Please wait ${waitSec} seconds before resending the code.`,
-          retryAfterSeconds: waitSec,
-        });
-        return;
-      }
-
-      const channel = String(row.channel) as OtpChannel;
-      const identifier = String(row.identifier);
-      const now = nowIso();
-      const expiresAt = new Date(Date.now() + otpCfg.ttlSeconds * 1000).toISOString();
-
-      let nextCodeHash: string;
-      if (row.user_id) {
-        const code = generateOtpCode();
-        nextCodeHash = hashOtpCode(code);
-        const delivery = await deliverOtp(channel, identifier, "password_reset", code, otpCfg.ttlSeconds, otpCfg);
-        if (!delivery.delivered) {
-          res.status(502).json({ error: delivery.error || "Could not resend reset code." });
-          return;
-        }
-      } else {
-        nextCodeHash = hashOtpCode(crypto.randomBytes(24).toString("hex"));
-      }
-
-      await query(
-        `UPDATE otp_challenges
-         SET code_hash = ?, attempts = 0, resend_count = resend_count + 1, last_sent_at = ?, expires_at = ?
-         WHERE id = ? AND consumed_at IS NULL AND verified_at IS NULL`,
-        [nextCodeHash, now, expiresAt, parsed.data.challenge_id]
-      );
-
-      res.json({
-        challengeId: parsed.data.challenge_id,
-        channel,
-        maskedIdentifier: maskIdentifier(channel, identifier),
-        expiresInSeconds: otpCfg.ttlSeconds,
-        resendCooldownSeconds: otpCfg.resendCooldownSeconds,
-        message: "If an account exists for that contact, a new reset code has been sent.",
-      });
-    } catch (err) {
-      console.error("Forgot password OTP resend error:", err);
-      res.status(500).json({ error: "Could not resend reset code." });
-    }
-  });
-
-  app.post("/api/auth/forgot-password/verify-otp", async (req: Request, res: Response) => {
-    try {
-      const ip = extractClientIp(req.headers, req.ip);
-      const ipLimit = checkRateLimit(`otp-verify:${ip}`, 30, 15 * 60 * 1000);
-      if (!ipLimit.allowed) {
-        res.status(429).json({ error: "Too many verification attempts. Please try again later." });
-        return;
-      }
-
-      const parsed = otpVerifySchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid verification code." });
-        return;
-      }
-
-      const found = await query(
-        "SELECT * FROM otp_challenges WHERE id = ? AND purpose = 'password_reset'",
-        [parsed.data.challenge_id]
-      );
-      const row = found.rows[0];
-      if (!row || row.consumed_at || row.verified_at) {
-        res.status(400).json({ error: "Verification code is invalid or already used." });
-        return;
-      }
-
-      if (new Date(String(row.expires_at)).getTime() <= Date.now()) {
-        res.status(400).json({ error: "Verification code has expired. Please request a new code." });
-        return;
-      }
-
-      const attempts = toNum(row.attempts, 0);
-      const maxAttempts = toNum(row.max_attempts, OTP_MAX_ATTEMPTS);
-      if (attempts >= maxAttempts) {
-        res.status(429).json({ error: "Too many invalid attempts. Please request a new reset code." });
-        return;
-      }
-
-      const incRes = await query(
-        `UPDATE otp_challenges SET attempts = attempts + 1
-         WHERE id = ? AND consumed_at IS NULL AND verified_at IS NULL AND attempts < max_attempts`,
-        [parsed.data.challenge_id]
-      );
-      if (incRes.rowsAffected === 0) {
-        res.status(429).json({ error: "Verification attempt limit reached or code already used." });
-        return;
-      }
-
-      const isValid = Boolean(row.user_id) && verifyOtpCode(parsed.data.otp, String(row.code_hash));
-      if (!isValid) {
-        const remaining = Math.max(0, maxAttempts - (attempts + 1));
-        res.status(400).json({
-          error:
-            remaining > 0
-              ? `Incorrect verification code. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.`
-              : "Too many incorrect attempts. Please request a new reset code.",
-          attemptsRemaining: remaining,
-        });
-        return;
-      }
-
-      const now = nowIso();
-      const consumeRes = await query(
-        `UPDATE otp_challenges SET verified_at = ?, consumed_at = ?
-         WHERE id = ? AND consumed_at IS NULL AND verified_at IS NULL`,
-        [now, now, parsed.data.challenge_id]
-      );
-      if (consumeRes.rowsAffected === 0) {
-        res.status(400).json({ error: "Verification code was already used." });
-        return;
-      }
-
-      // Issue a single-use short-lived reset token for setting the new password
-      const resetToken = crypto.randomBytes(32).toString("hex");
-      const tokenHash = hashToken(resetToken);
-      const resetExpiresAt = new Date(Date.now() + RESET_TOKEN_TTL_MINUTES * 60 * 1000).toISOString();
-      await query("DELETE FROM password_resets WHERE user_id = ?", [String(row.user_id)]);
-      await query(
-        "INSERT INTO password_resets (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
-        [tokenHash, String(row.user_id), resetExpiresAt, now]
-      );
-
-      res.json({
-        resetToken,
-        expiresInMinutes: RESET_TOKEN_TTL_MINUTES,
-        message: "Verification successful. You can now set a new password.",
-      });
-    } catch (err) {
-      console.error("Forgot password OTP verify error:", err);
-      res.status(500).json({ error: "Could not verify reset code." });
-    }
-  });
-
-  async function consumeResetTokenAndChangePassword(rawToken: string, newPassword: string, res: Response) {
-    const tokenHash = hashToken(rawToken);
-    const found = await query("SELECT * FROM password_resets WHERE token_hash = ?", [tokenHash]);
-    const row = found.rows[0];
-    if (!row || new Date(String(row.expires_at)).getTime() <= Date.now()) {
-      if (row) await query("DELETE FROM password_resets WHERE token_hash = ?", [tokenHash]);
-      res.status(400).json({ error: "Reset session is invalid or expired. Please verify with a new OTP." });
-      return;
-    }
-    // Atomically delete token first so it can never be replayed concurrently
-    const delRes = await query("DELETE FROM password_resets WHERE token_hash = ?", [tokenHash]);
-    if (delRes.rowsAffected === 0) {
-      res.status(400).json({ error: "Reset session was already used." });
-      return;
-    }
-    const { hash, salt } = hashPassword(newPassword);
-    await query(
-      "UPDATE users SET password_hash = ?, salt = ?, updated_at = ? WHERE id = ?",
-      [hash, salt, nowIso(), String(row.user_id)]
-    );
-    // Revoke all existing sessions so any unauthorized device is signed out immediately
-    await query("DELETE FROM sessions WHERE user_id = ?", [String(row.user_id)]);
-    res.json({ ok: true, message: "Password updated successfully. Please sign in with your new password." });
-  }
-
-  app.post("/api/auth/forgot-password/reset", async (req: Request, res: Response) => {
-    try {
-      const parsed = resetWithTokenSchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid reset request." });
-        return;
-      }
-      await consumeResetTokenAndChangePassword(parsed.data.reset_token, parsed.data.password, res);
-    } catch (err) {
-      console.error("Password reset error:", err);
-      res.status(500).json({ error: "Could not reset password." });
     }
   });
 
   app.post("/api/auth/reset-password", async (req: Request, res: Response) => {
     try {
-      const token = String(req.body?.token || req.body?.reset_token || "").trim();
-      const newPassword = String(req.body?.password || "");
-      if (!token || newPassword.length < 6 || newPassword.length > 128) {
-        res.status(400).json({ error: "Valid reset token and password (min 6 characters) are required." });
+      const ip = extractClientIp(req.headers, req.ip);
+      if (!checkRateLimit(`reset-pw:${ip}`, 20, 15 * 60 * 1000).allowed) {
+        res.status(429).json({ error: "Too many reset attempts. Please wait a few minutes and try again." });
         return;
       }
-      await consumeResetTokenAndChangePassword(token, newPassword, res);
-    } catch {
+
+      const parsed = resetPasswordSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid password reset request." });
+        return;
+      }
+
+      if (parsed.data.confirm_password !== undefined && parsed.data.confirm_password !== parsed.data.password) {
+        res.status(400).json({ error: "New password and confirmation do not match." });
+        return;
+      }
+
+      const tokenHash = hashToken(parsed.data.token);
+      const found = await query("SELECT * FROM password_resets WHERE token_hash = ?", [tokenHash]);
+      const row = found.rows[0];
+      if (!row || new Date(String(row.expires_at)).getTime() <= Date.now()) {
+        if (row) await query("DELETE FROM password_resets WHERE token_hash = ?", [tokenHash]);
+        res.status(400).json({ error: "This password reset link is invalid or has expired. Please request a new one." });
+        return;
+      }
+
+      const delRes = await query("DELETE FROM password_resets WHERE token_hash = ?", [tokenHash]);
+      if (delRes.rowsAffected === 0) {
+        res.status(400).json({ error: "This password reset link has already been used. Please request a new one." });
+        return;
+      }
+
+      const userId = String(row.user_id);
+      const { hash, salt } = hashPassword(parsed.data.password);
+      await query(
+        "UPDATE users SET password_hash = ?, salt = ?, updated_at = ? WHERE id = ?",
+        [hash, salt, nowIso(), userId]
+      );
+      await query("DELETE FROM sessions WHERE user_id = ?", [userId]);
+
+      const userRes = await query("SELECT email FROM users WHERE id = ?", [userId]);
+      const recipientEmail = publicEmail(userRes.rows[0]?.email);
+      if (recipientEmail && isEmailConfigured()) {
+        const origin = resolvePublicOrigin(req);
+        void (async () => {
+          const branding = await loadEmailBranding(origin);
+          await sendPasswordChangedEmail({
+            to: recipientEmail,
+            supportEmail: branding.supportEmail,
+            logoUrl: branding.logoUrl,
+            brandName: branding.brandName,
+            primaryColor: branding.primaryColor,
+          });
+        })().catch(() => {});
+      }
+
+      res.json({
+        ok: true,
+        message: "Your password has been reset successfully. Please sign in with your new password.",
+      });
+    } catch (err) {
+      console.error("Password reset error:", err);
       res.status(500).json({ error: "Could not reset password." });
     }
   });
@@ -1447,7 +920,7 @@ async function startServer() {
   app.get("/api/settings", async (req: Request, res: Response) => {
     try {
       const keysParam = typeof req.query.keys === "string" ? req.query.keys.split(",").map((k) => k.trim()).filter(Boolean) : [];
-      const blockedKeys = new Set(["payment_settings", "moneyback_settings", OTP_SETTINGS_KEY]);
+      const blockedKeys = new Set(["payment_settings", "moneyback_settings", "otp_settings"]);
       const safeKeys = keysParam.filter((k) => !blockedKeys.has(k));
 
       if (keysParam.length > 0 && safeKeys.length === 0) {
@@ -2863,7 +2336,7 @@ async function startServer() {
   app.put("/api/admin/settings/:key", requireAnyPermission("settings.edit", "shipping.edit", "pages.edit"), async (req: AuthRequest, res: Response) => {
     try {
       const key = String(req.params.key || "").trim();
-      if (!key || key === "payment_settings" || key === "moneyback_settings" || key === OTP_SETTINGS_KEY) {
+      if (!key || key === "payment_settings" || key === "moneyback_settings" || key === "otp_settings") {
         res.status(400).json({ error: "This setting is not supported." });
         return;
       }
@@ -2887,101 +2360,6 @@ async function startServer() {
       res.json({ ok: true, key });
     } catch {
       res.status(500).json({ error: "Failed to save settings." });
-    }
-  });
-
-  // Admin OTP & Account Recovery Settings (encrypted secrets stored in site_settings.otp_settings)
-  const otpSettingsUpdateSchema = z.object({
-    ttl_seconds: z.number().int().min(60, "Expiration must be at least 60 seconds.").max(1800, "Expiration cannot exceed 30 minutes."),
-    resend_cooldown_seconds: z.number().int().min(15, "Resend cooldown must be at least 15 seconds.").max(300, "Resend cooldown cannot exceed 5 minutes."),
-    max_attempts: z.number().int().min(3, "Max attempts must be at least 3.").max(10, "Max attempts cannot exceed 10."),
-    max_resends: z.number().int().min(1, "Max resends must be at least 1.").max(10, "Max resends cannot exceed 10."),
-    email_provider: z.enum(["none", "resend", "webhook"]),
-    email_from: z.string().max(200).optional(),
-    email_webhook_url: z.string().max(500).optional(),
-    resend_api_key: z.string().max(500).optional(),
-    clear_resend_api_key: z.boolean().optional(),
-    email_webhook_key: z.string().max(500).optional(),
-    clear_email_webhook_key: z.boolean().optional(),
-    sms_provider: z.enum(["none", "twilio", "gateway"]),
-    twilio_account_sid: z.string().max(120).optional(),
-    twilio_from_number: z.string().max(40).optional(),
-    twilio_auth_token: z.string().max(500).optional(),
-    clear_twilio_auth_token: z.boolean().optional(),
-    sms_api_url: z.string().max(500).optional(),
-    sms_sender_id: z.string().max(60).optional(),
-    sms_api_key: z.string().max(500).optional(),
-    clear_sms_api_key: z.boolean().optional(),
-  });
-
-  app.get("/api/admin/otp-settings", requirePermission("settings.view"), async (_req: AuthRequest, res: Response) => {
-    try {
-      const stored = await loadStoredOtpSettings();
-      res.json(buildMaskedOtpSettingsResponse(stored));
-    } catch (err) {
-      console.error("Load OTP settings error:", err instanceof Error ? err.message : "unknown");
-      res.status(500).json({ error: "Failed to load OTP settings." });
-    }
-  });
-
-  app.put("/api/admin/otp-settings", requirePermission("settings.edit"), async (req: AuthRequest, res: Response) => {
-    try {
-      const parsed = otpSettingsUpdateSchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid OTP settings." });
-        return;
-      }
-      const existing = await loadStoredOtpSettings();
-      const merged = mergeOtpSettings(existing, parsed.data);
-      await query(
-        `INSERT INTO site_settings (key, value, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-        [OTP_SETTINGS_KEY, JSON.stringify(merged), nowIso()]
-      );
-      res.json(buildMaskedOtpSettingsResponse(merged));
-    } catch (err) {
-      if (err instanceof HttpError) {
-        res.status(err.statusCode).json({ error: err.message });
-        return;
-      }
-      console.error("Save OTP settings error:", err instanceof Error ? err.message : "unknown");
-      res.status(500).json({ error: "Failed to save OTP settings." });
-    }
-  });
-
-  app.post("/api/admin/otp-settings/test", requirePermission("settings.edit"), async (req: AuthRequest, res: Response) => {
-    try {
-      const channel = req.body?.channel === "phone" ? "phone" : req.body?.channel === "email" ? "email" : null;
-      const target = String(req.body?.target || "").trim();
-      if (!channel || !target) {
-        res.status(400).json({ error: "Select a delivery channel and enter a valid test recipient." });
-        return;
-      }
-      const normalized = normalizeIdentifier(target, channel);
-      if (!normalized) {
-        res.status(400).json({
-          error:
-            channel === "email"
-              ? "Please enter a valid email address."
-              : "Please enter a valid mobile number (e.g. 017XXXXXXXX or +88017XXXXXXXX).",
-        });
-        return;
-      }
-      const otpCfg = await loadOtpConfig();
-      const code = generateOtpCode();
-      const delivery = await deliverOtp(channel, normalized.value, "password_reset", code, otpCfg.ttlSeconds, otpCfg);
-      if (!delivery.delivered) {
-        res.status(502).json({ error: delivery.error || "Test delivery failed." });
-        return;
-      }
-      res.json({
-        ok: true,
-        provider: delivery.provider,
-        message: `Test ${channel === "email" ? "email" : "SMS"} sent via ${delivery.provider} to ${maskIdentifier(channel, normalized.value)}.`,
-      });
-    } catch (err) {
-      console.error("OTP test delivery error:", err instanceof Error ? err.message : "unknown");
-      res.status(500).json({ error: "Could not send test OTP message." });
     }
   });
 

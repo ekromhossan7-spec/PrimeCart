@@ -1,18 +1,9 @@
-import crypto from "node:crypto";
+export type IdentifierChannel = "email" | "phone";
 
-export type OtpChannel = "email" | "phone";
-export type OtpPurpose = "register" | "password_reset";
-
-export const OTP_LENGTH = 6;
-export const OTP_TTL_SECONDS = 5 * 60; // 5 minutes
-export const OTP_RESEND_COOLDOWN_SECONDS = 60; // 60 seconds
-export const OTP_MAX_ATTEMPTS = 5;
-export const OTP_MAX_RESENDS = 5;
-export const OTP_MAX_SENDS_PER_HOUR = 5;
-export const RESET_TOKEN_TTL_MINUTES = 15;
+export const RESET_TOKEN_TTL_MINUTES = 30;
 
 export interface NormalizedIdentifier {
-  channel: OtpChannel;
+  channel: IdentifierChannel;
   value: string;
 }
 
@@ -42,7 +33,7 @@ export function normalizePhone(raw: string): string | null {
   return null;
 }
 
-export function normalizeIdentifier(raw: string, preferredChannel?: OtpChannel): NormalizedIdentifier | null {
+export function normalizeIdentifier(raw: string, preferredChannel?: IdentifierChannel): NormalizedIdentifier | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
@@ -63,18 +54,7 @@ export function normalizeIdentifier(raw: string, preferredChannel?: OtpChannel):
   return phone ? { channel: "phone", value: phone } : null;
 }
 
-export function maskIdentifier(channel: OtpChannel, value: string): string {
-  if (channel === "email") {
-    const [local, domain] = value.split("@");
-    if (!local || !domain) return "***";
-    if (local.length <= 2) return `${local[0] || "*"}***@${domain}`;
-    return `${local.slice(0, 2)}${"*".repeat(Math.min(4, Math.max(2, local.length - 2)))}@${domain}`;
-  }
-  if (value.length <= 6) return "****";
-  return `${value.slice(0, 6)}****${value.slice(-3)}`;
-}
-
-// Synthetic internal DB key for phone-only accounts so existing users.email NOT NULL UNIQUE constraint stays intact
+// Synthetic internal DB key preserved for legacy phone-only accounts & admin employee records
 const PHONE_EMAIL_PREFIX = "__phone__:";
 
 export function makePhoneOnlyEmailPlaceholder(normalizedPhone: string): string {
@@ -90,31 +70,6 @@ export function publicEmail(email: unknown): string | null {
   const trimmed = email.trim();
   if (!trimmed || isPlaceholderEmail(trimmed)) return null;
   return trimmed;
-}
-
-export function generateOtpCode(): string {
-  return crypto.randomInt(100000, 1000000).toString();
-}
-
-export function hashOtpCode(code: string): string {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const digest = crypto.scryptSync(code, salt, 32).toString("hex");
-  return `${salt}:${digest}`;
-}
-
-export function verifyOtpCode(code: string, stored: string): boolean {
-  const parts = stored.split(":");
-  if (parts.length !== 2) return false;
-  const [salt, expectedHex] = parts;
-  if (!salt || !expectedHex) return false;
-  try {
-    const computed = crypto.scryptSync(code, salt, 32);
-    const expected = Buffer.from(expectedHex, "hex");
-    if (computed.length !== expected.length) return false;
-    return crypto.timingSafeEqual(computed, expected);
-  } catch {
-    return false;
-  }
 }
 
 export function extractClientIp(headers: Record<string, string | string[] | undefined>, fallbackIp?: string): string {

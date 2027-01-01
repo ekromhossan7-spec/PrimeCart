@@ -22,7 +22,6 @@ import {
   type WorkerRouter,
 } from "../env.ts";
 import { generateShortHex } from "../crypto-compat.ts";
-import { OTP_SETTINGS_KEY } from "../otp-edge.ts";
 import {
   classifyTrafficSource,
   getPublicTrackingSettingsEdge,
@@ -174,7 +173,7 @@ export function registerStorefrontRoutes(router: WorkerRouter) {
   router.get("/api/settings", async (rc: RouteContext) => {
     const keysRaw = rc.url.searchParams.get("keys") || "";
     const keysParam = keysRaw ? keysRaw.split(",").map((k) => k.trim()).filter(Boolean) : [];
-    const blockedKeys = new Set(["payment_settings", "moneyback_settings", OTP_SETTINGS_KEY]);
+    const blockedKeys = new Set(["payment_settings", "moneyback_settings", "otp_settings"]);
     const safeKeys = keysParam.filter((k) => !blockedKeys.has(k));
     if (keysParam.length > 0 && safeKeys.length === 0) return jsonResponse({});
 

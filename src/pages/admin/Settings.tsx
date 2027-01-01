@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { Palette, RotateCcw, Truck, ArrowRight, KeyRound } from "lucide-react";
+import { Palette, RotateCcw, Truck, ArrowRight } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -273,25 +273,6 @@ const AdminSettings = () => {
         <Button asChild variant="outline" className="gap-1.5">
           <Link to="/admin/delivery-systems">
             Manage Providers <ArrowRight className="h-4 w-4" />
-          </Link>
-        </Button>
-      </Card>
-
-      <Card className="p-6 border-border flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <span className="h-10 w-10 rounded-xl bg-secondary text-primary border border-primary/15 flex items-center justify-center shrink-0">
-            <KeyRound className="h-5 w-5" />
-          </span>
-          <div>
-            <h2 className="font-semibold text-base">OTP &amp; Account Recovery</h2>
-            <p className="text-xs text-muted-foreground">
-              Configure SMS &amp; email OTP gateways, expiration time, resend cooldown, and max attempts.
-            </p>
-          </div>
-        </div>
-        <Button asChild variant="outline" className="gap-1.5">
-          <Link to="/admin/otp-settings">
-            Configure OTP <ArrowRight className="h-4 w-4" />
           </Link>
         </Button>
       </Card>

@@ -69,19 +69,6 @@ export function randomHex(byteLength: number): string {
   return bytesToHex(randomBytes(byteLength));
 }
 
-export function randomOtp6(): string {
-  // Unbiased 6-digit OTP generation in [100000, 999999]
-  const range = 900000;
-  const maxValid = Math.floor(0xffffffff / range) * range;
-  const buf = new Uint32Array(1);
-  while (true) {
-    crypto.getRandomValues(buf);
-    if (buf[0] < maxValid) {
-      return String(100000 + (buf[0] % range));
-    }
-  }
-}
-
 export async function sha256Bytes(input: string | Uint8Array): Promise<Uint8Array> {
   const data = typeof input === "string" ? encoder.encode(input) : input;
   const digest = await crypto.subtle.digest("SHA-256", toArrayBuffer(data));

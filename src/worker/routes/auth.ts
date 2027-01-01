@@ -30,52 +30,36 @@ import {
   type WorkerRouter,
 } from "../env.ts";
 import {
-  generateOtpCode,
-  hashOtpCodeWorker,
   hashPasswordWorker,
-  makePhoneOnlyEmailPlaceholder,
-  maskIdentifier,
+  normalizeEmail,
   normalizeIdentifier,
   normalizePhone,
-  OTP_MAX_ATTEMPTS,
-  OTP_MAX_SENDS_PER_HOUR,
   publicEmail,
   RESET_TOKEN_TTL_MINUTES,
-  verifyOtpCodeCompat,
   verifyPasswordCompat,
-  type OtpChannel,
 } from "../crypto-compat.ts";
 import {
-  deliverOtpEdge,
-  OTP_SETTINGS_KEY,
-  resolveOtpRuntimeConfigEdge,
-  type StoredOtpSettings,
-} from "../otp-edge.ts";
+  isEmailConfiguredWorker,
+  sendPasswordChangedEmailWorker,
+  sendPasswordResetEmailWorker,
+} from "../email-edge.ts";
 
-const registerOtpRequestSchema = z.object({
+const registerSchema = z.object({
   full_name: z.string().trim().min(1, "Full name is required.").max(120),
-  identifier: z.string().trim().min(3, "Enter a valid email or mobile number.").max(200),
-  channel: z.enum(["email", "phone"]).optional(),
+  email: z.string().trim().email("Please enter a valid email address.").max(200),
+  phone: z.string().trim().max(30).optional(),
   password: z.string().min(6, "Password must be at least 6 characters.").max(128),
+  confirm_password: z.string().max(128).optional(),
 });
 
-const otpVerifySchema = z.object({
-  challenge_id: z.string().uuid("Invalid verification session."),
-  otp: z.string().trim().regex(/^\d{6}$/, "Enter the 6-digit verification code."),
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().min(3, "Please enter your registered email address.").max(200),
 });
 
-const otpResendSchema = z.object({
-  challenge_id: z.string().uuid("Invalid verification session."),
-});
-
-const forgotRequestSchema = z.object({
-  identifier: z.string().trim().min(3, "Enter your registered email or mobile number.").max(200),
-  channel: z.enum(["email", "phone"]).optional(),
-});
-
-const resetWithTokenSchema = z.object({
-  reset_token: z.string().trim().min(16, "Invalid or expired reset session.").max(256),
+const resetPasswordSchema = z.object({
+  token: z.string().trim().min(16, "Reset link is invalid or incomplete.").max(256),
   password: z.string().min(6, "Password must be at least 6 characters.").max(128),
+  confirm_password: z.string().max(128).optional(),
 });
 
 const loginSchema = z.object({
@@ -92,32 +76,8 @@ const changePasswordSchema = z.object({
 
 const changePwAttempts = new Map<string, { count: number; resetAt: number }>();
 
-async function loadOtpConfig(env: WorkerEnv) {
-  const stored = await getSettingValue<StoredOtpSettings>(env, OTP_SETTINGS_KEY, {});
-  return resolveOtpRuntimeConfigEdge(stored, env);
-}
-
-async function countRecentOtpSends(env: WorkerEnv, identifier: string, purpose: "register" | "password_reset"): Promise<number> {
-  const cutoff = new Date(Date.now() - 60 * 60 * 1000).toISOString();
-  const r = await queryDb(
-    env,
-    "SELECT COUNT(*) as cnt FROM otp_challenges WHERE identifier = ? AND purpose = ? AND created_at >= ?",
-    [identifier, purpose, cutoff]
-  );
-  return toNum(r.rows[0]?.cnt, 0);
-}
-
-async function findLastOtpSentAt(env: WorkerEnv, identifier: string, purpose: "register" | "password_reset"): Promise<number> {
-  const r = await queryDb(
-    env,
-    "SELECT last_sent_at FROM otp_challenges WHERE identifier = ? AND purpose = ? ORDER BY last_sent_at DESC LIMIT 1",
-    [identifier, purpose]
-  );
-  const raw = r.rows[0]?.last_sent_at;
-  if (!raw) return 0;
-  const ms = new Date(String(raw)).getTime();
-  return Number.isFinite(ms) ? ms : 0;
-}
+const GENERIC_FORGOT_MESSAGE =
+  "If an account exists for that email address, we've sent a password reset link. It expires in 30 minutes.";
 
 function formatAuthUserPayload(row: Record<string, unknown>, access: Awaited<ReturnType<typeof getUserAccessEdge>>) {
   return {
@@ -132,233 +92,101 @@ function formatAuthUserPayload(row: Record<string, unknown>, access: Awaited<Ret
   };
 }
 
-async function consumeResetToken(env: WorkerEnv, rawToken: string, newPassword: string): Promise<Response> {
-  const tokenHash = await sha256Hex(rawToken);
-  const found = await queryDb(env, "SELECT * FROM password_resets WHERE token_hash = ?", [tokenHash]);
-  const row = found.rows[0];
-  if (!row || new Date(String(row.expires_at)).getTime() <= Date.now()) {
-    if (row) await queryDb(env, "DELETE FROM password_resets WHERE token_hash = ?", [tokenHash]);
-    return jsonResponse({ error: "Reset session is invalid or expired. Please verify with a new OTP." }, 400);
+function resolveOriginFromRequest(request: Request): string {
+  const url = new URL(request.url);
+  const host = url.hostname.toLowerCase();
+  const isLocal = host === "localhost" || host === "127.0.0.1";
+  if (!isLocal && url.protocol !== "https:") {
+    return `https://${url.host}`;
   }
-  const delRes = await queryDb(env, "DELETE FROM password_resets WHERE token_hash = ?", [tokenHash]);
-  if (delRes.rowsAffected === 0) {
-    return jsonResponse({ error: "Reset session was already used." }, 400);
-  }
-  const { hash, salt } = await hashPasswordWorker(newPassword);
-  await queryDb(env, "UPDATE users SET password_hash = ?, salt = ?, updated_at = ? WHERE id = ?", [
-    hash,
-    salt,
-    nowIso(),
-    String(row.user_id),
+  return url.origin;
+}
+
+async function loadEmailBrandingWorker(env: WorkerEnv, origin: string) {
+  const [header, theme, footer] = await Promise.all([
+    getSettingValue<Record<string, unknown>>(env, "header_settings", {}),
+    getSettingValue<Record<string, unknown>>(env, "theme_settings", {}),
+    getSettingValue<Record<string, unknown>>(env, "footer_settings", {}),
   ]);
-  await revokeAllUserSessionsEdge(env, String(row.user_id));
-  return jsonResponse({ ok: true, message: "Password updated successfully. Please sign in with your new password." });
+  const rawLogo = typeof header?.logo_url === "string" ? header.logo_url.trim() : "";
+  const logoUrl = rawLogo.startsWith("/") ? `${origin}${rawLogo}` : rawLogo;
+  const brandName = typeof header?.brand_name === "string" && header.brand_name.trim() ? header.brand_name.trim() : "Prime Cart";
+  const primaryColor = typeof theme?.primary_color === "string" ? theme.primary_color.trim() : "#700151";
+  const supportEmail =
+    (typeof footer?.contact_email === "string" && footer.contact_email.trim()) ||
+    (typeof footer?.email === "string" && footer.email.trim()) ||
+    "";
+  return { logoUrl, brandName, primaryColor, supportEmail };
 }
 
 export function registerAuthRoutes(router: WorkerRouter) {
   router.get("/api/auth/setup-status", async (rc: RouteContext) => {
     const r = await queryDb(rc.env, "SELECT COUNT(*) as cnt FROM user_roles WHERE role = 'admin'");
-    const otpCfg = await loadOtpConfig(rc.env);
     return jsonResponse({
       hasAdmin: toNum(r.rows[0]?.cnt, 0) > 0,
       adminEmailConfigured: Boolean(readEnv(rc.env, "ADMIN_EMAIL")),
-      otpDelivery: { email: otpCfg.email.configured, phone: otpCfg.sms.configured },
+      emailConfigured: isEmailConfiguredWorker(rc.env),
     });
   });
 
-  router.post("/api/auth/register", () =>
-    jsonResponse({ error: "Registration requires OTP verification. Please use the sign-up form to request a verification code." }, 400)
-  );
-
-  router.post("/api/auth/register/request-otp", async (rc: RouteContext) => {
+  router.post("/api/auth/register", async (rc: RouteContext) => {
     const ip = extractClientIp(rc.request);
-    const ipLimit = checkRateLimit(`otp-reg-send:${ip}`, 20, 15 * 60 * 1000);
-    if (!ipLimit.allowed) {
-      return jsonResponse({ error: `Too many verification requests. Please wait ${ipLimit.retryAfterSeconds} seconds and try again.` }, 429);
-    }
-    const body = await readJson(rc.request);
-    const parsed = registerOtpRequestSchema.safeParse(body);
-    if (!parsed.success) return jsonResponse({ error: parsed.error.issues[0]?.message || "Invalid registration details." }, 400);
-
-    const normalized = normalizeIdentifier(parsed.data.identifier, parsed.data.channel);
-    if (!normalized) {
-      return jsonResponse({
-        error: parsed.data.channel === "phone"
-          ? "Please enter a valid mobile number (e.g. 017XXXXXXXX or +88017XXXXXXXX)."
-          : parsed.data.channel === "email"
-          ? "Please enter a valid email address."
-          : "Please enter a valid email address or mobile number.",
-      }, 400);
-    }
-    const { channel, value } = normalized;
-    const otpCfg = await loadOtpConfig(rc.env);
-    if (!(channel === "email" ? otpCfg.email.configured : otpCfg.sms.configured)) {
-      return jsonResponse({
-        error: channel === "email"
-          ? "Email OTP delivery is not configured yet. Ask the store administrator to configure it in Admin → OTP & Recovery Settings."
-          : "SMS OTP delivery is not configured yet. Ask the store administrator to configure it in Admin → OTP & Recovery Settings.",
-      }, 503);
+    if (!checkRateLimit(`register:${ip}`, 15, 15 * 60 * 1000).allowed) {
+      return jsonResponse({ error: "Too many registration attempts. Please try again later." }, 429);
     }
 
-    const existing = channel === "email"
-      ? await queryDb(rc.env, "SELECT id FROM users WHERE email = ?", [value])
-      : await queryDb(rc.env, "SELECT id FROM users WHERE phone_normalized = ?", [value]);
-    if (existing.rows.length > 0) {
-      return jsonResponse({
-        error: channel === "email"
-          ? "An account with this email already exists. Please sign in or reset your password."
-          : "An account with this mobile number already exists. Please sign in or reset your password.",
-      }, 409);
+    const parsed = registerSchema.safeParse(await readJson(rc.request));
+    if (!parsed.success) {
+      return jsonResponse({ error: parsed.error.issues[0]?.message || "Invalid registration details." }, 400);
     }
 
-    const lastSentMs = await findLastOtpSentAt(rc.env, value, "register");
-    const elapsedSec = Math.floor((Date.now() - lastSentMs) / 1000);
-    if (lastSentMs > 0 && elapsedSec < otpCfg.resendCooldownSeconds) {
-      const waitSec = otpCfg.resendCooldownSeconds - elapsedSec;
-      return jsonResponse({ error: `Please wait ${waitSec} seconds before requesting another code.`, retryAfterSeconds: waitSec }, 429);
-    }
-    const recentCount = await countRecentOtpSends(rc.env, value, "register");
-    if (recentCount >= OTP_MAX_SENDS_PER_HOUR) {
-      return jsonResponse({ error: "Too many verification codes requested. Please try again later." }, 429);
+    const email = normalizeEmail(parsed.data.email);
+    if (!email) {
+      return jsonResponse({ error: "Please enter a valid email address." }, 400);
     }
 
-    const code = generateOtpCode();
-    const codeHash = await hashOtpCodeWorker(code);
-    const { hash: passwordHash, salt: passwordSalt } = await hashPasswordWorker(parsed.data.password);
-    const delivery = await deliverOtpEdge(channel, value, "register", code, otpCfg.ttlSeconds, otpCfg);
-    if (!delivery.delivered) {
-      return jsonResponse({ error: delivery.error || "Could not send verification code. Please try again." }, 502);
+    if (parsed.data.confirm_password !== undefined && parsed.data.confirm_password !== parsed.data.password) {
+      return jsonResponse({ error: "Password and confirm password do not match." }, 400);
     }
 
+    const rawPhone = (parsed.data.phone || "").trim();
+    let phoneNormalized: string | null = null;
+    if (rawPhone) {
+      phoneNormalized = normalizePhone(rawPhone);
+      if (!phoneNormalized) {
+        return jsonResponse({ error: "Please enter a valid mobile number (e.g. 017XXXXXXXX or +88017XXXXXXXX)." }, 400);
+      }
+      const dupPhone = await queryDb(rc.env, "SELECT id FROM users WHERE phone_normalized = ?", [phoneNormalized]);
+      if (dupPhone.rows.length > 0) {
+        return jsonResponse({ error: "An account with this mobile number already exists. Please sign in instead." }, 409);
+      }
+    }
+
+    const existingEmail = await queryDb(rc.env, "SELECT id FROM users WHERE email = ?", [email]);
+    if (existingEmail.rows.length > 0) {
+      return jsonResponse({ error: "An account with this email already exists. Please sign in or reset your password." }, 409);
+    }
+
+    const { hash, salt } = await hashPasswordWorker(parsed.data.password);
     const now = nowIso();
-    const expiresAt = new Date(Date.now() + otpCfg.ttlSeconds * 1000).toISOString();
-    const challengeId = newId();
-    await queryDb(rc.env, "UPDATE otp_challenges SET consumed_at = ? WHERE identifier = ? AND purpose = 'register' AND consumed_at IS NULL", [now, value]);
-    await queryDb(
-      rc.env,
-      `INSERT INTO otp_challenges (
-        id, purpose, channel, identifier, full_name, password_hash, password_salt, code_hash,
-        attempts, max_attempts, resend_count, max_resends, last_sent_at, expires_at, created_at
-      ) VALUES (?, 'register', ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`,
-      [challengeId, channel, value, parsed.data.full_name, passwordHash, passwordSalt, codeHash, otpCfg.maxAttempts, otpCfg.maxResends, now, expiresAt, now]
-    );
-    return jsonResponse({
-      challengeId,
-      channel,
-      maskedIdentifier: maskIdentifier(channel, value),
-      expiresInSeconds: otpCfg.ttlSeconds,
-      resendCooldownSeconds: otpCfg.resendCooldownSeconds,
-      message: channel === "email"
-        ? "We sent a 6-digit verification code to your email address."
-        : "We sent a 6-digit verification code to your mobile number.",
-    });
-  });
-
-  router.post("/api/auth/register/resend-otp", async (rc: RouteContext) => {
-    const ip = extractClientIp(rc.request);
-    if (!checkRateLimit(`otp-reg-send:${ip}`, 20, 15 * 60 * 1000).allowed) {
-      return jsonResponse({ error: "Too many requests. Please wait a moment and try again." }, 429);
-    }
-    const parsed = otpResendSchema.safeParse(await readJson(rc.request));
-    if (!parsed.success) return jsonResponse({ error: "Invalid verification session." }, 400);
-
-    const found = await queryDb(rc.env, "SELECT * FROM otp_challenges WHERE id = ? AND purpose = 'register'", [parsed.data.challenge_id]);
-    const row = found.rows[0];
-    if (!row || row.consumed_at || row.verified_at) {
-      return jsonResponse({ error: "This verification session has expired. Please start again." }, 400);
-    }
-    const otpCfg = await loadOtpConfig(rc.env);
-    if (toNum(row.resend_count, 0) >= toNum(row.max_resends, otpCfg.maxResends)) {
-      return jsonResponse({ error: "Maximum resend limit reached. Please start registration again." }, 429);
-    }
-    const lastSentMs = new Date(String(row.last_sent_at)).getTime();
-    const elapsedSec = Math.floor((Date.now() - lastSentMs) / 1000);
-    if (elapsedSec < otpCfg.resendCooldownSeconds) {
-      const waitSec = otpCfg.resendCooldownSeconds - elapsedSec;
-      return jsonResponse({ error: `Please wait ${waitSec} seconds before resending the code.`, retryAfterSeconds: waitSec }, 429);
-    }
-
-    const channel = String(row.channel) as OtpChannel;
-    const identifier = String(row.identifier);
-    const code = generateOtpCode();
-    const codeHash = await hashOtpCodeWorker(code);
-    const delivery = await deliverOtpEdge(channel, identifier, "register", code, otpCfg.ttlSeconds, otpCfg);
-    if (!delivery.delivered) return jsonResponse({ error: delivery.error || "Could not resend verification code." }, 502);
-
-    const now = nowIso();
-    const expiresAt = new Date(Date.now() + otpCfg.ttlSeconds * 1000).toISOString();
-    await queryDb(
-      rc.env,
-      `UPDATE otp_challenges SET code_hash = ?, attempts = 0, resend_count = resend_count + 1, last_sent_at = ?, expires_at = ?
-       WHERE id = ? AND consumed_at IS NULL AND verified_at IS NULL`,
-      [codeHash, now, expiresAt, parsed.data.challenge_id]
-    );
-    return jsonResponse({
-      challengeId: parsed.data.challenge_id,
-      channel,
-      maskedIdentifier: maskIdentifier(channel, identifier),
-      expiresInSeconds: otpCfg.ttlSeconds,
-      resendCooldownSeconds: otpCfg.resendCooldownSeconds,
-      message: "A new verification code has been sent.",
-    });
-  });
-
-  router.post("/api/auth/register/verify-otp", async (rc: RouteContext) => {
-    const ip = extractClientIp(rc.request);
-    if (!checkRateLimit(`otp-verify:${ip}`, 30, 15 * 60 * 1000).allowed) {
-      return jsonResponse({ error: "Too many verification attempts. Please try again later." }, 429);
-    }
-    const parsed = otpVerifySchema.safeParse(await readJson(rc.request));
-    if (!parsed.success) return jsonResponse({ error: parsed.error.issues[0]?.message || "Invalid verification code." }, 400);
-
-    const found = await queryDb(rc.env, "SELECT * FROM otp_challenges WHERE id = ? AND purpose = 'register'", [parsed.data.challenge_id]);
-    const row = found.rows[0];
-    if (!row || row.consumed_at || row.verified_at) return jsonResponse({ error: "Verification code is invalid or already used." }, 400);
-    if (new Date(String(row.expires_at)).getTime() <= Date.now()) return jsonResponse({ error: "Verification code has expired. Please request a new code." }, 400);
-
-    const attempts = toNum(row.attempts, 0);
-    const maxAttempts = toNum(row.max_attempts, OTP_MAX_ATTEMPTS);
-    if (attempts >= maxAttempts) return jsonResponse({ error: "Too many invalid attempts. Please start again." }, 429);
-
-    const inc = await queryDb(
-      rc.env,
-      "UPDATE otp_challenges SET attempts = attempts + 1 WHERE id = ? AND consumed_at IS NULL AND verified_at IS NULL AND attempts < max_attempts",
-      [parsed.data.challenge_id]
-    );
-    if (inc.rowsAffected === 0) return jsonResponse({ error: "Verification attempt limit reached." }, 429);
-
-    const isValid = await verifyOtpCodeCompat(parsed.data.otp, String(row.code_hash));
-    if (!isValid) {
-      const remaining = Math.max(0, maxAttempts - (attempts + 1));
-      return jsonResponse({
-        error: remaining > 0 ? `Incorrect verification code. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.` : "Too many incorrect attempts. Please request a new code.",
-        attemptsRemaining: remaining,
-      }, 400);
-    }
-
-    const now = nowIso();
-    const consume = await queryDb(
-      rc.env,
-      "UPDATE otp_challenges SET verified_at = ?, consumed_at = ? WHERE id = ? AND consumed_at IS NULL AND verified_at IS NULL",
-      [now, now, parsed.data.challenge_id]
-    );
-    if (consume.rowsAffected === 0) return jsonResponse({ error: "Verification code was already used." }, 400);
-
-    const channel = String(row.channel) as OtpChannel;
-    const identifier = String(row.identifier);
-    const dbEmail = channel === "email" ? identifier : makePhoneOnlyEmailPlaceholder(identifier);
-    const dbPhone = channel === "phone" ? identifier : null;
     const userId = newId();
+
     await queryDb(
       rc.env,
       `INSERT INTO users (id, email, password_hash, salt, full_name, phone, phone_normalized, email_verified, phone_verified, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [userId, dbEmail, String(row.password_hash), String(row.password_salt), row.full_name ? String(row.full_name) : null, dbPhone, dbPhone, channel === "email" ? 1 : 0, channel === "phone" ? 1 : 0, now, now]
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+      [userId, email, hash, salt, parsed.data.full_name, rawPhone || null, phoneNormalized, now, now]
     );
+
     const adminEmail = readEnv(rc.env, "ADMIN_EMAIL").toLowerCase();
     const existingAdmin = await queryDb(rc.env, "SELECT COUNT(*) as cnt FROM user_roles WHERE role = 'admin'");
-    const roleToAssign = toNum(existingAdmin.rows[0]?.cnt, 0) === 0 || (channel === "email" && adminEmail && identifier === adminEmail) ? "admin" : "user";
-    await queryDb(rc.env, "INSERT OR IGNORE INTO user_roles (id, user_id, role, created_at) VALUES (?, ?, ?, ?)", [newId(), userId, roleToAssign, now]);
+    const roleToAssign = toNum(existingAdmin.rows[0]?.cnt, 0) === 0 || (adminEmail && email === adminEmail) ? "admin" : "user";
+    await queryDb(rc.env, "INSERT OR IGNORE INTO user_roles (id, user_id, role, created_at) VALUES (?, ?, ?, ?)", [
+      newId(),
+      userId,
+      roleToAssign,
+      now,
+    ]);
 
     const session = await createSessionEdge(rc.env, userId);
     const access = await getUserAccessEdge(rc.env, userId);
@@ -387,7 +215,6 @@ export function registerAuthRoutes(router: WorkerRouter) {
       : await queryDb(rc.env, "SELECT * FROM users WHERE phone_normalized = ?", [normalized.value]);
     const row = found.rows[0];
     if (!row) {
-      // Equalize timing slightly on non-existent users
       await hashPasswordEdge(parsed.data.password);
       return jsonResponse({ error: "Invalid email/mobile number or password." }, 401);
     }
@@ -398,7 +225,6 @@ export function registerAuthRoutes(router: WorkerRouter) {
     }
 
     const userId = String(row.id);
-    // Seamlessly upgrade legacy Node scrypt hashes to Web Crypto PBKDF2-SHA256
     if (check.needsRehash) {
       const upgraded = await hashPasswordEdge(parsed.data.password);
       await queryDb(rc.env, "UPDATE users SET password_hash = ?, salt = ?, updated_at = ? WHERE id = ?", [
@@ -431,217 +257,143 @@ export function registerAuthRoutes(router: WorkerRouter) {
 
   router.get("/api/auth/me", (rc: RouteContext) => jsonResponse({ user: rc.authUser || null }));
 
-  router.post("/api/auth/forgot-password", () =>
-    jsonResponse({ message: "Please use the Forgot Password OTP verification flow to reset your password." })
-  );
-
-  router.post("/api/auth/forgot-password/request-otp", async (rc: RouteContext) => {
+  router.post("/api/auth/forgot-password", async (rc: RouteContext) => {
     const ip = extractClientIp(rc.request);
-    const ipLimit = checkRateLimit(`otp-reset-send:${ip}`, 20, 15 * 60 * 1000);
+    const ipLimit = checkRateLimit(`forgot-ip:${ip}`, 10, 15 * 60 * 1000);
     if (!ipLimit.allowed) {
-      return jsonResponse({ error: `Too many password reset requests. Please wait ${ipLimit.retryAfterSeconds} seconds and try again.` }, 429);
-    }
-    const parsed = forgotRequestSchema.safeParse(await readJson(rc.request));
-    if (!parsed.success) return jsonResponse({ error: parsed.error.issues[0]?.message || "Enter your registered email or mobile number." }, 400);
-
-    const normalized = normalizeIdentifier(parsed.data.identifier, parsed.data.channel);
-    if (!normalized) {
-      return jsonResponse({
-        error: parsed.data.channel === "phone"
-          ? "Please enter a valid mobile number (e.g. 017XXXXXXXX or +88017XXXXXXXX)."
-          : parsed.data.channel === "email"
-          ? "Please enter a valid email address."
-          : "Please enter a valid email address or mobile number.",
-      }, 400);
+      return jsonResponse(
+        { error: `Too many password reset requests. Please wait ${ipLimit.retryAfterSeconds} seconds and try again.` },
+        429
+      );
     }
 
-    const { channel, value } = normalized;
-    const otpCfg = await loadOtpConfig(rc.env);
-    const lastSentMs = await findLastOtpSentAt(rc.env, value, "password_reset");
-    const elapsedSec = Math.floor((Date.now() - lastSentMs) / 1000);
-    if (lastSentMs > 0 && elapsedSec < otpCfg.resendCooldownSeconds) {
-      const waitSec = otpCfg.resendCooldownSeconds - elapsedSec;
-      return jsonResponse({ error: `Please wait ${waitSec} seconds before requesting another reset code.`, retryAfterSeconds: waitSec }, 429);
-    }
-    if ((await countRecentOtpSends(rc.env, value, "password_reset")) >= OTP_MAX_SENDS_PER_HOUR) {
-      return jsonResponse({ error: "Too many reset codes requested. Please try again later." }, 429);
-    }
-    if (!(channel === "email" ? otpCfg.email.configured : otpCfg.sms.configured)) {
-      return jsonResponse({
-        error: channel === "email"
-          ? "Email OTP delivery is not configured yet. Please configure it in Admin → OTP & Recovery Settings (or Worker Secrets)."
-          : "SMS OTP delivery is not configured yet. Please configure it in Admin → OTP & Recovery Settings (or Worker Secrets).",
-      }, 503);
+    const parsed = forgotPasswordSchema.safeParse(await readJson(rc.request));
+    if (!parsed.success) {
+      return jsonResponse({ error: parsed.error.issues[0]?.message || "Please enter a valid email address." }, 400);
     }
 
-    const found = channel === "email"
-      ? await queryDb(rc.env, "SELECT id FROM users WHERE email = ?", [value])
-      : await queryDb(rc.env, "SELECT id FROM users WHERE phone_normalized = ?", [value]);
+    const email = normalizeEmail(parsed.data.email);
+    if (!email) {
+      return jsonResponse({ error: "Please enter a valid email address." }, 400);
+    }
+
+    const emailLimit = checkRateLimit(`forgot-email:${email}`, 5, 15 * 60 * 1000);
+    if (!emailLimit.allowed) {
+      return jsonResponse(
+        { error: `Too many password reset requests for this email. Please wait ${emailLimit.retryAfterSeconds} seconds and try again.` },
+        429
+      );
+    }
+
+    if (!isEmailConfiguredWorker(rc.env)) {
+      return jsonResponse(
+        { error: "Password reset email service is not configured yet. Please contact the store administrator." },
+        503
+      );
+    }
+
+    const found = await queryDb(rc.env, "SELECT id, email FROM users WHERE email = ?", [email]);
     const userRow = found.rows[0];
-    const challengeId = newId();
-    const now = nowIso();
-    const expiresAt = new Date(Date.now() + otpCfg.ttlSeconds * 1000).toISOString();
+    const recipientEmail = userRow ? publicEmail(userRow.email) : null;
 
-    if (userRow) {
-      const code = generateOtpCode();
-      const codeHash = await hashOtpCodeWorker(code);
-      const delivery = await deliverOtpEdge(channel, value, "password_reset", code, otpCfg.ttlSeconds, otpCfg);
-      if (!delivery.delivered) return jsonResponse({ error: delivery.error || "Could not send reset code. Please try again." }, 502);
-      await queryDb(rc.env, "UPDATE otp_challenges SET consumed_at = ? WHERE identifier = ? AND purpose = 'password_reset' AND consumed_at IS NULL", [now, value]);
+    if (userRow && recipientEmail) {
+      const rawToken = randomHex(32);
+      const tokenHash = await sha256Hex(rawToken);
+      const now = nowIso();
+      const expiresAt = new Date(Date.now() + RESET_TOKEN_TTL_MINUTES * 60 * 1000).toISOString();
+
+      await queryDb(rc.env, "DELETE FROM password_resets WHERE user_id = ? OR expires_at < ?", [
+        String(userRow.id),
+        now,
+      ]);
       await queryDb(
         rc.env,
-        `INSERT INTO otp_challenges (
-          id, purpose, channel, identifier, user_id, code_hash,
-          attempts, max_attempts, resend_count, max_resends, last_sent_at, expires_at, created_at
-        ) VALUES (?, 'password_reset', ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)`,
-        [challengeId, channel, value, String(userRow.id), codeHash, otpCfg.maxAttempts, otpCfg.maxResends, now, expiresAt, now]
+        "INSERT INTO password_resets (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+        [tokenHash, String(userRow.id), expiresAt, now]
       );
-    } else {
-      const decoyHash = await hashOtpCodeWorker(randomHex(24));
-      await queryDb(
-        rc.env,
-        `INSERT INTO otp_challenges (
-          id, purpose, channel, identifier, user_id, code_hash,
-          attempts, max_attempts, resend_count, max_resends, last_sent_at, expires_at, created_at
-        ) VALUES (?, 'password_reset', ?, ?, NULL, ?, 0, ?, 0, ?, ?, ?, ?)`,
-        [challengeId, channel, value, decoyHash, otpCfg.maxAttempts, otpCfg.maxResends, now, expiresAt, now]
-      );
+
+      const origin = resolveOriginFromRequest(rc.request);
+      const resetUrl = `${origin}/reset-password?token=${encodeURIComponent(rawToken)}`;
+      const branding = await loadEmailBrandingWorker(rc.env, origin);
+
+      const sendResult = await sendPasswordResetEmailWorker(rc.env, {
+        to: recipientEmail,
+        resetUrl,
+        expiresMinutes: RESET_TOKEN_TTL_MINUTES,
+        logoUrl: branding.logoUrl,
+        brandName: branding.brandName,
+        primaryColor: branding.primaryColor,
+      });
+
+      if (!sendResult.sent) {
+        // Delete the unusable token so orphaned records aren't left behind
+        await queryDb(rc.env, "DELETE FROM password_resets WHERE token_hash = ?", [tokenHash]);
+      }
     }
 
-    return jsonResponse({
-      challengeId,
-      channel,
-      maskedIdentifier: maskIdentifier(channel, value),
-      expiresInSeconds: otpCfg.ttlSeconds,
-      resendCooldownSeconds: otpCfg.resendCooldownSeconds,
-      message: channel === "email"
-        ? "If an account exists for that email address, a 6-digit reset code has been sent."
-        : "If an account exists for that mobile number, a 6-digit reset code has been sent.",
-    });
-  });
-
-  router.post("/api/auth/forgot-password/resend-otp", async (rc: RouteContext) => {
-    const ip = extractClientIp(rc.request);
-    if (!checkRateLimit(`otp-reset-send:${ip}`, 20, 15 * 60 * 1000).allowed) {
-      return jsonResponse({ error: "Too many requests. Please wait a moment and try again." }, 429);
-    }
-    const parsed = otpResendSchema.safeParse(await readJson(rc.request));
-    if (!parsed.success) return jsonResponse({ error: "Invalid verification session." }, 400);
-
-    const found = await queryDb(rc.env, "SELECT * FROM otp_challenges WHERE id = ? AND purpose = 'password_reset'", [parsed.data.challenge_id]);
-    const row = found.rows[0];
-    if (!row || row.consumed_at || row.verified_at) return jsonResponse({ error: "This reset session has expired. Please start again." }, 400);
-
-    const otpCfg = await loadOtpConfig(rc.env);
-    if (toNum(row.resend_count, 0) >= toNum(row.max_resends, otpCfg.maxResends)) {
-      return jsonResponse({ error: "Maximum resend limit reached. Please start again." }, 429);
-    }
-    const lastSentMs = new Date(String(row.last_sent_at)).getTime();
-    const elapsedSec = Math.floor((Date.now() - lastSentMs) / 1000);
-    if (elapsedSec < otpCfg.resendCooldownSeconds) {
-      const waitSec = otpCfg.resendCooldownSeconds - elapsedSec;
-      return jsonResponse({ error: `Please wait ${waitSec} seconds before resending the code.`, retryAfterSeconds: waitSec }, 429);
-    }
-    const channel = String(row.channel) as OtpChannel;
-    const identifier = String(row.identifier);
-    let nextCodeHash: string;
-    if (row.user_id) {
-      const code = generateOtpCode();
-      nextCodeHash = await hashOtpCodeWorker(code);
-      const delivery = await deliverOtpEdge(channel, identifier, "password_reset", code, otpCfg.ttlSeconds, otpCfg);
-      if (!delivery.delivered) return jsonResponse({ error: delivery.error || "Could not resend reset code." }, 502);
-    } else {
-      nextCodeHash = await hashOtpCodeWorker(randomHex(24));
-    }
-    const now = nowIso();
-    const expiresAt = new Date(Date.now() + otpCfg.ttlSeconds * 1000).toISOString();
-    await queryDb(
-      rc.env,
-      `UPDATE otp_challenges SET code_hash = ?, attempts = 0, resend_count = resend_count + 1, last_sent_at = ?, expires_at = ?
-       WHERE id = ? AND consumed_at IS NULL AND verified_at IS NULL`,
-      [nextCodeHash, now, expiresAt, parsed.data.challenge_id]
-    );
-    return jsonResponse({
-      challengeId: parsed.data.challenge_id,
-      channel,
-      maskedIdentifier: maskIdentifier(channel, identifier),
-      expiresInSeconds: otpCfg.ttlSeconds,
-      resendCooldownSeconds: otpCfg.resendCooldownSeconds,
-      message: "If an account exists for that contact, a new reset code has been sent.",
-    });
-  });
-
-  router.post("/api/auth/forgot-password/verify-otp", async (rc: RouteContext) => {
-    const ip = extractClientIp(rc.request);
-    if (!checkRateLimit(`otp-verify:${ip}`, 30, 15 * 60 * 1000).allowed) {
-      return jsonResponse({ error: "Too many verification attempts. Please try again later." }, 429);
-    }
-    const parsed = otpVerifySchema.safeParse(await readJson(rc.request));
-    if (!parsed.success) return jsonResponse({ error: parsed.error.issues[0]?.message || "Invalid verification code." }, 400);
-
-    const found = await queryDb(rc.env, "SELECT * FROM otp_challenges WHERE id = ? AND purpose = 'password_reset'", [parsed.data.challenge_id]);
-    const row = found.rows[0];
-    if (!row || row.consumed_at || row.verified_at) return jsonResponse({ error: "Verification code is invalid or already used." }, 400);
-    if (new Date(String(row.expires_at)).getTime() <= Date.now()) return jsonResponse({ error: "Verification code has expired. Please request a new code." }, 400);
-
-    const attempts = toNum(row.attempts, 0);
-    const maxAttempts = toNum(row.max_attempts, OTP_MAX_ATTEMPTS);
-    if (attempts >= maxAttempts) return jsonResponse({ error: "Too many invalid attempts. Please request a new reset code." }, 429);
-
-    const inc = await queryDb(
-      rc.env,
-      "UPDATE otp_challenges SET attempts = attempts + 1 WHERE id = ? AND consumed_at IS NULL AND verified_at IS NULL AND attempts < max_attempts",
-      [parsed.data.challenge_id]
-    );
-    if (inc.rowsAffected === 0) return jsonResponse({ error: "Verification attempt limit reached or code already used." }, 429);
-
-    const isValid = Boolean(row.user_id) && (await verifyOtpCodeCompat(parsed.data.otp, String(row.code_hash)));
-    if (!isValid) {
-      const remaining = Math.max(0, maxAttempts - (attempts + 1));
-      return jsonResponse({
-        error: remaining > 0 ? `Incorrect verification code. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.` : "Too many incorrect attempts. Please request a new reset code.",
-        attemptsRemaining: remaining,
-      }, 400);
-    }
-    const now = nowIso();
-    const consume = await queryDb(
-      rc.env,
-      "UPDATE otp_challenges SET verified_at = ?, consumed_at = ? WHERE id = ? AND consumed_at IS NULL AND verified_at IS NULL",
-      [now, now, parsed.data.challenge_id]
-    );
-    if (consume.rowsAffected === 0) return jsonResponse({ error: "Verification code was already used." }, 400);
-
-    const resetToken = randomHex(32);
-    const tokenHash = await sha256Hex(resetToken);
-    const resetExpiresAt = new Date(Date.now() + RESET_TOKEN_TTL_MINUTES * 60 * 1000).toISOString();
-    await queryDb(rc.env, "DELETE FROM password_resets WHERE user_id = ?", [String(row.user_id)]);
-    await queryDb(rc.env, "INSERT INTO password_resets (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)", [
-      tokenHash,
-      String(row.user_id),
-      resetExpiresAt,
-      now,
-    ]);
-    return jsonResponse({
-      resetToken,
-      expiresInMinutes: RESET_TOKEN_TTL_MINUTES,
-      message: "Verification successful. You can now set a new password.",
-    });
-  });
-
-  router.post("/api/auth/forgot-password/reset", async (rc: RouteContext) => {
-    const parsed = resetWithTokenSchema.safeParse(await readJson(rc.request));
-    if (!parsed.success) return jsonResponse({ error: parsed.error.issues[0]?.message || "Invalid reset request." }, 400);
-    return consumeResetToken(rc.env, parsed.data.reset_token, parsed.data.password);
+    return jsonResponse({ ok: true, message: GENERIC_FORGOT_MESSAGE });
   });
 
   router.post("/api/auth/reset-password", async (rc: RouteContext) => {
-    const body = await readJson(rc.request);
-    const token = String(body?.token || body?.reset_token || "").trim();
-    const newPassword = String(body?.password || "");
-    if (!token || newPassword.length < 6 || newPassword.length > 128) {
-      return jsonResponse({ error: "Valid reset token and password (min 6 characters) are required." }, 400);
+    const ip = extractClientIp(rc.request);
+    if (!checkRateLimit(`reset-pw:${ip}`, 20, 15 * 60 * 1000).allowed) {
+      return jsonResponse({ error: "Too many reset attempts. Please wait a few minutes and try again." }, 429);
     }
-    return consumeResetToken(rc.env, token, newPassword);
+
+    const parsed = resetPasswordSchema.safeParse(await readJson(rc.request));
+    if (!parsed.success) {
+      return jsonResponse({ error: parsed.error.issues[0]?.message || "Invalid password reset request." }, 400);
+    }
+
+    if (parsed.data.confirm_password !== undefined && parsed.data.confirm_password !== parsed.data.password) {
+      return jsonResponse({ error: "New password and confirmation do not match." }, 400);
+    }
+
+    const tokenHash = await sha256Hex(parsed.data.token);
+    const found = await queryDb(rc.env, "SELECT * FROM password_resets WHERE token_hash = ?", [tokenHash]);
+    const row = found.rows[0];
+    if (!row || new Date(String(row.expires_at)).getTime() <= Date.now()) {
+      if (row) await queryDb(rc.env, "DELETE FROM password_resets WHERE token_hash = ?", [tokenHash]);
+      return jsonResponse({ error: "This password reset link is invalid or has expired. Please request a new one." }, 400);
+    }
+
+    // Atomically delete token before updating password so it is strictly single-use
+    const delRes = await queryDb(rc.env, "DELETE FROM password_resets WHERE token_hash = ?", [tokenHash]);
+    if (delRes.rowsAffected === 0) {
+      return jsonResponse({ error: "This password reset link has already been used. Please request a new one." }, 400);
+    }
+
+    const userId = String(row.user_id);
+    const { hash, salt } = await hashPasswordWorker(parsed.data.password);
+    await queryDb(rc.env, "UPDATE users SET password_hash = ?, salt = ?, updated_at = ? WHERE id = ?", [
+      hash,
+      salt,
+      nowIso(),
+      userId,
+    ]);
+    await revokeAllUserSessionsEdge(rc.env, userId);
+
+    const userRes = await queryDb(rc.env, "SELECT email FROM users WHERE id = ?", [userId]);
+    const recipientEmail = publicEmail(userRes.rows[0]?.email);
+    if (recipientEmail && isEmailConfiguredWorker(rc.env)) {
+      const origin = resolveOriginFromRequest(rc.request);
+      const notifyTask = (async () => {
+        const branding = await loadEmailBrandingWorker(rc.env, origin);
+        await sendPasswordChangedEmailWorker(rc.env, {
+          to: recipientEmail,
+          supportEmail: branding.supportEmail,
+          logoUrl: branding.logoUrl,
+          brandName: branding.brandName,
+          primaryColor: branding.primaryColor,
+        });
+      })().catch(() => {});
+      if (rc.ctx?.waitUntil) rc.ctx.waitUntil(notifyTask);
+    }
+
+    return jsonResponse({
+      ok: true,
+      message: "Your password has been reset successfully. Please sign in with your new password.",
+    });
   });
 
   router.get("/api/account/profile", async (rc: RouteContext) => {

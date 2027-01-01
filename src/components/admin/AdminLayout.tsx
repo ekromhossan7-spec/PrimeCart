@@ -26,7 +26,6 @@ import {
   LayoutTemplate,
   LineChart,
   Radar,
-  KeyRound,
 } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { Button } from "@/components/ui/button";
@@ -52,7 +51,6 @@ const NAV_ITEMS = [
   { title: "Roles & Permissions", url: "/admin/roles", icon: ShieldCheck, permission: "roles.view" },
   { title: "Tracking & Pixel", url: "/admin/tracking-settings", icon: Radar, permission: "tracking.view" },
   { title: "Settings", url: "/admin/settings", icon: Settings, permission: "settings.view" },
-  { title: "OTP & Recovery", url: "/admin/otp-settings", icon: KeyRound, permission: "settings.view" },
   { title: "Delivery System", url: "/admin/delivery-systems", icon: PlugZap, permission: "delivery_systems.view" },
 ];
 

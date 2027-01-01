@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type { Request, Response, NextFunction } from "express";
 import { query, nowIso, toBool, parseJson } from "./db.ts";
-import { publicEmail } from "./otp.ts";
+import { publicEmail } from "./authHelpers.ts";
 import {
   ALL_PERMISSION_KEYS,
   sanitizePermissions,
