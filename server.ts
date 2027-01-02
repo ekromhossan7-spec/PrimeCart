@@ -43,6 +43,23 @@ import {
   permissionGranted,
 } from "./src/lib/permissions.ts";
 import {
+  INVENTORY_SETTINGS_KEY,
+  extractOrderProductQuantities,
+  isEligibleTopSellingStatus,
+  normalizeInventorySettings,
+  type StockMovementType,
+} from "./src/lib/inventory.ts";
+import {
+  actorFromReq,
+  formatAuditLog,
+  formatStockMovement,
+  getInventorySettings,
+  getTopSellingRankingData,
+  recordAuditLog,
+  recordStockMovement,
+  syncOrderStockTransition,
+} from "./src/server/inventoryAudit.ts";
+import {
   HttpError,
   encryptSecret,
   decryptSecret,
@@ -846,6 +863,15 @@ async function startServer() {
     }
   });
 
+  app.get("/api/products/top-selling-ranking", async (req: Request, res: Response) => {
+    try {
+      const data = await getTopSellingRankingData(req.query.period, req.query.limit);
+      res.json(data);
+    } catch {
+      res.status(500).json({ error: "Failed to compute top selling ranking." });
+    }
+  });
+
   app.get("/api/products/:slug", async (req: Request, res: Response) => {
     try {
       const slug = String(req.params.slug || "");
@@ -1523,6 +1549,31 @@ async function startServer() {
         ]
       );
       const created = (await query("SELECT * FROM products WHERE id = ?", [id])).rows[0];
+      const initQty = Math.max(0, Math.round(toNum(b.stock_quantity, 0)));
+      const actor = actorFromReq(req);
+      if (initQty > 0) {
+        await recordStockMovement({
+          product_id: id,
+          product_name: name,
+          change_qty: initQty,
+          previous_qty: 0,
+          new_qty: initQty,
+          movement_type: "product_created",
+          reason: "Initial stock set when product was created",
+          reference_type: "product",
+          reference_id: id,
+          actor,
+        });
+      }
+      await recordAuditLog({
+        actor,
+        action: "product.created",
+        module: "products",
+        entity_type: "product",
+        entity_id: id,
+        entity_label: name,
+        details: { price: toNum(b.price, 0), stock_quantity: initQty, sku: b.sku || null },
+      });
       res.status(201).json(formatProduct(created as Record<string, unknown>));
     } catch (err) {
       console.error("Create product error:", err);
@@ -1533,6 +1584,9 @@ async function startServer() {
   app.put("/api/admin/products/:id", requirePermission("products.edit"), async (req: AuthRequest, res: Response) => {
     try {
       const id = String(req.params.id);
+      const prevRes = await query("SELECT name, stock_quantity FROM products WHERE id = ? LIMIT 1", [id]);
+      const prevRow = prevRes.rows[0];
+      const prevQty = prevRow ? Math.max(0, Math.round(toNum(prevRow.stock_quantity, 0))) : 0;
       const b = req.body || {};
       const name = String(b.name || "").trim();
       if (!name) {
@@ -1540,6 +1594,7 @@ async function startServer() {
         return;
       }
       const slug = safeSlug(b.slug || name);
+      const nextQty = Math.max(0, Math.round(toNum(b.stock_quantity, 0)));
       await query(
         `UPDATE products SET
           name = ?, slug = ?, description = ?, short_description = ?, price = ?, compare_price = ?, purchase_price = ?,
@@ -1562,13 +1617,37 @@ async function startServer() {
           JSON.stringify(Array.isArray(b.tags) ? b.tags : []),
           b.sku || null,
           b.in_stock === false ? 0 : 1,
-          toNum(b.stock_quantity, 0),
+          nextQty,
           b.featured ? 1 : 0,
           nowIso(),
           id,
         ]
       );
       const updated = (await query("SELECT * FROM products WHERE id = ?", [id])).rows[0];
+      const actor = actorFromReq(req);
+      if (prevRow && nextQty !== prevQty) {
+        await recordStockMovement({
+          product_id: id,
+          product_name: name,
+          change_qty: nextQty - prevQty,
+          previous_qty: prevQty,
+          new_qty: nextQty,
+          movement_type: "product_updated",
+          reason: "Stock quantity updated from product editor",
+          reference_type: "product",
+          reference_id: id,
+          actor,
+        });
+      }
+      await recordAuditLog({
+        actor,
+        action: "product.updated",
+        module: "products",
+        entity_type: "product",
+        entity_id: id,
+        entity_label: name,
+        details: { price: toNum(b.price, 0), previous_qty: prevQty, stock_quantity: nextQty },
+      });
       res.json(updated ? formatProduct(updated as Record<string, unknown>) : { ok: true });
     } catch {
       res.status(400).json({ error: "Could not update product." });
@@ -1577,10 +1656,299 @@ async function startServer() {
 
   app.delete("/api/admin/products/:id", requirePermission("products.delete"), async (req: AuthRequest, res: Response) => {
     try {
-      await query("DELETE FROM products WHERE id = ?", [String(req.params.id)]);
+      const id = String(req.params.id);
+      const prev = (await query("SELECT name FROM products WHERE id = ? LIMIT 1", [id])).rows[0];
+      await query("DELETE FROM products WHERE id = ?", [id]);
+      await recordAuditLog({
+        actor: actorFromReq(req),
+        action: "product.deleted",
+        module: "products",
+        entity_type: "product",
+        entity_id: id,
+        entity_label: prev?.name ? String(prev.name) : id,
+      });
       res.json({ ok: true });
     } catch {
       res.status(500).json({ error: "Could not delete product." });
+    }
+  });
+
+  // Admin Stock Management
+  app.get(
+    "/api/admin/stock",
+    requireAnyPermission("stock_management.view", "products.view", "dashboard.view"),
+    async (_req: AuthRequest, res: Response) => {
+      try {
+        const [settings, productsRes, ordersRes, movementsRes] = await Promise.all([
+          getInventorySettings(),
+          query("SELECT * FROM products ORDER BY name ASC"),
+          query("SELECT items, order_status FROM orders WHERE trashed_at IS NULL"),
+          query("SELECT product_id, COUNT(*) as cnt FROM stock_movements GROUP BY product_id"),
+        ]);
+        const soldMap = new Map<string, number>();
+        for (const row of ordersRes.rows) {
+          if (!isEligibleTopSellingStatus(row.order_status)) continue;
+          for (const q of extractOrderProductQuantities(parseJson(row.items, []))) {
+            soldMap.set(q.product_id, (soldMap.get(q.product_id) || 0) + q.quantity);
+          }
+        }
+        const mvCountMap = new Map<string, number>(
+          movementsRes.rows.map((r) => [String(r.product_id), toNum(r.cnt, 0)])
+        );
+        let totalUnits = 0;
+        let lowStockCount = 0;
+        let outOfStockCount = 0;
+        let totalSold = 0;
+        const products = productsRes.rows.map((row) => {
+          const p = formatProduct(row as Record<string, unknown>);
+          const qty = Math.max(0, Math.round(toNum(p.stock_quantity, 0)));
+          const sold = soldMap.get(p.id) || 0;
+          const isOut = qty <= 0 || p.in_stock === false;
+          const isLow = qty < settings.low_stock_threshold;
+          totalUnits += qty;
+          totalSold += sold;
+          if (isOut) outOfStockCount += 1;
+          if (isLow) lowStockCount += 1;
+          return {
+            ...p,
+            sold_units: sold,
+            is_low_stock: isLow,
+            is_out_of_stock: isOut,
+            movement_count: mvCountMap.get(p.id) || 0,
+          };
+        });
+        res.json({
+          settings,
+          summary: {
+            total_products: products.length,
+            total_units: totalUnits,
+            low_stock_count: lowStockCount,
+            out_of_stock_count: outOfStockCount,
+            total_units_sold: totalSold,
+          },
+          products,
+        });
+      } catch {
+        res.status(500).json({ error: "Failed to load inventory." });
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/stock/adjust",
+    requireAnyPermission("stock_management.edit", "stock_management.manage", "products.edit"),
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const schema = z.object({
+          product_id: z.string().trim().min(1),
+          direction: z.enum(["in", "out", "set"]),
+          quantity: z.number().finite().min(0).max(1_000_000),
+          reason: z.string().trim().min(3, "Please provide a reason for this stock adjustment.").max(400),
+        });
+        const parsed = schema.safeParse(req.body);
+        if (!parsed.success) {
+          res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid stock adjustment." });
+          return;
+        }
+        const { product_id, direction, quantity, reason } = parsed.data;
+        const deltaQty = Math.round(quantity);
+        if ((direction === "in" || direction === "out") && deltaQty <= 0) {
+          res.status(400).json({ error: "Quantity must be greater than 0." });
+          return;
+        }
+        const prodRes = await query("SELECT * FROM products WHERE id = ? LIMIT 1", [product_id]);
+        const prodRow = prodRes.rows[0];
+        if (!prodRow) {
+          res.status(404).json({ error: "Product not found." });
+          return;
+        }
+        const prevQty = Math.max(0, Math.round(toNum(prodRow.stock_quantity, 0)));
+        const newQty =
+          direction === "in"
+            ? prevQty + deltaQty
+            : direction === "out"
+              ? Math.max(0, prevQty - deltaQty)
+              : Math.max(0, deltaQty);
+        const changeQty = newQty - prevQty;
+        const movementType: StockMovementType = changeQty >= 0 ? "manual_in" : "manual_out";
+        const actor = actorFromReq(req);
+        const now = nowIso();
+
+        await query("UPDATE products SET stock_quantity = ?, in_stock = ?, updated_at = ? WHERE id = ?", [
+          newQty,
+          newQty > 0 ? 1 : 0,
+          now,
+          product_id,
+        ]);
+
+        const movementId = newId();
+        await query(
+          `INSERT INTO stock_movements (
+            id, product_id, product_name, change_qty, previous_qty, new_qty,
+            movement_type, reason, reference_type, reference_id,
+            actor_id, actor_name, actor_email, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', NULL, ?, ?, ?, ?)`,
+          [
+            movementId,
+            product_id,
+            String(prodRow.name || ""),
+            changeQty,
+            prevQty,
+            newQty,
+            movementType,
+            reason,
+            actor.id,
+            actor.name,
+            actor.email,
+            now,
+          ]
+        );
+
+        await recordAuditLog({
+          actor,
+          action: movementType === "manual_in" ? "stock.adjusted_in" : "stock.adjusted_out",
+          module: "stock_management",
+          entity_type: "product",
+          entity_id: product_id,
+          entity_label: String(prodRow.name || ""),
+          details: { previous_qty: prevQty, new_qty: newQty, change_qty: changeQty, reason, direction },
+        });
+
+        const [updatedProd, createdMv] = await Promise.all([
+          query("SELECT * FROM products WHERE id = ? LIMIT 1", [product_id]),
+          query("SELECT * FROM stock_movements WHERE id = ? LIMIT 1", [movementId]),
+        ]);
+        res.json({
+          product: updatedProd.rows[0] ? formatProduct(updatedProd.rows[0] as Record<string, unknown>) : null,
+          movement: createdMv.rows[0] ? formatStockMovement(createdMv.rows[0] as Record<string, unknown>) : null,
+        });
+      } catch {
+        res.status(500).json({ error: "Failed to adjust stock." });
+      }
+    }
+  );
+
+  app.get(
+    "/api/admin/stock/movements",
+    requireAnyPermission("stock_management.view", "products.view"),
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const productId = typeof req.query.product_id === "string" ? req.query.product_id.trim() : "";
+        const type = typeof req.query.type === "string" ? req.query.type.trim() : "";
+        const limit = Math.min(Math.max(Math.round(Number(req.query.limit) || 150), 1), 500);
+        const where: string[] = [];
+        const args: (string | number)[] = [];
+        if (productId) {
+          where.push("product_id = ?");
+          args.push(productId);
+        }
+        if (type && type !== "all") {
+          where.push("movement_type = ?");
+          args.push(type);
+        }
+        const sql = `SELECT * FROM stock_movements${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC LIMIT ?`;
+        args.push(limit);
+        const r = await query(sql, args);
+        res.json(r.rows.map((row) => formatStockMovement(row as Record<string, unknown>)));
+      } catch {
+        res.status(500).json({ error: "Failed to load stock history." });
+      }
+    }
+  );
+
+  app.put(
+    "/api/admin/stock/settings",
+    requireAnyPermission("stock_management.manage", "stock_management.edit", "settings.edit"),
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const next = normalizeInventorySettings(req.body);
+        await query(
+          `INSERT INTO site_settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+          [INVENTORY_SETTINGS_KEY, JSON.stringify(next), nowIso()]
+        );
+        await recordAuditLog({
+          actor: actorFromReq(req),
+          action: "stock.settings_updated",
+          module: "stock_management",
+          entity_type: "setting",
+          entity_id: INVENTORY_SETTINGS_KEY,
+          entity_label: "Inventory Settings",
+          details: { ...next },
+        });
+        res.json(next);
+      } catch {
+        res.status(500).json({ error: "Failed to save inventory settings." });
+      }
+    }
+  );
+
+  // Admin Dynamic Audit Log
+  app.get("/api/admin/audit-logs", requirePermission("audit_logs.view"), async (req: AuthRequest, res: Response) => {
+    try {
+      const moduleFilter = typeof req.query.module === "string" ? req.query.module.trim() : "";
+      const actionFilter = typeof req.query.action === "string" ? req.query.action.trim() : "";
+      const actorFilter = typeof req.query.actor === "string" ? req.query.actor.trim() : "";
+      const search = typeof req.query.search === "string" ? req.query.search.trim().toLowerCase() : "";
+      const fromParam = typeof req.query.from === "string" ? req.query.from.trim() : "";
+      const toParam = typeof req.query.to === "string" ? req.query.to.trim() : "";
+      const limit = Math.min(Math.max(Math.round(Number(req.query.limit) || 100), 1), 500);
+      const offset = Math.max(0, Math.round(Number(req.query.offset) || 0));
+
+      const where: string[] = [];
+      const args: (string | number)[] = [];
+      if (moduleFilter && moduleFilter !== "all") {
+        where.push("module = ?");
+        args.push(moduleFilter);
+      }
+      if (actionFilter && actionFilter !== "all") {
+        where.push("action = ?");
+        args.push(actionFilter);
+      }
+      if (actorFilter && actorFilter !== "all") {
+        where.push("actor_id = ?");
+        args.push(actorFilter);
+      }
+      if (/^\d{4}-\d{2}-\d{2}$/.test(fromParam)) {
+        where.push("created_at >= ?");
+        args.push(`${fromParam}T00:00:00.000Z`);
+      }
+      if (/^\d{4}-\d{2}-\d{2}$/.test(toParam)) {
+        where.push("created_at <= ?");
+        args.push(`${toParam}T23:59:59.999Z`);
+      }
+      if (search) {
+        const like = `%${search}%`;
+        where.push(
+          "(LOWER(action) LIKE ? OR LOWER(module) LIKE ? OR LOWER(COALESCE(entity_label, '')) LIKE ? OR LOWER(COALESCE(actor_name, '')) LIKE ? OR LOWER(COALESCE(actor_email, '')) LIKE ? OR LOWER(COALESCE(details, '')) LIKE ?)"
+        );
+        args.push(like, like, like, like, like, like);
+      }
+      const whereSql = where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "";
+      const [countRes, itemsRes, modulesRes, actorsRes] = await Promise.all([
+        query(`SELECT COUNT(*) as cnt FROM audit_logs${whereSql}`, args),
+        query(`SELECT * FROM audit_logs${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`, [
+          ...args,
+          limit,
+          offset,
+        ]),
+        query("SELECT DISTINCT module FROM audit_logs ORDER BY module ASC"),
+        query(
+          "SELECT DISTINCT actor_id, actor_name, actor_email FROM audit_logs WHERE actor_id IS NOT NULL ORDER BY actor_name ASC"
+        ),
+      ]);
+      res.json({
+        total: toNum(countRes.rows[0]?.cnt, 0),
+        items: itemsRes.rows.map((r) => formatAuditLog(r as Record<string, unknown>)),
+        modules: modulesRes.rows.map((r) => String(r.module)),
+        actors: actorsRes.rows.map((r) => ({
+          id: String(r.actor_id),
+          name: r.actor_name ? String(r.actor_name) : null,
+          email: r.actor_email ? String(r.actor_email) : null,
+        })),
+      });
+    } catch {
+      res.status(500).json({ error: "Failed to load audit logs." });
     }
   });
 
@@ -1689,6 +2057,18 @@ async function startServer() {
         ]
       );
       const created = (await query("SELECT * FROM orders WHERE id = ?", [id])).rows[0];
+      const actor = actorFromReq(req);
+      const createdStatus = String(b.order_status || "pending");
+      await syncOrderStockTransition(id, createdStatus, actor);
+      await recordAuditLog({
+        actor,
+        action: "order.created",
+        module: "orders",
+        entity_type: "order",
+        entity_id: id,
+        entity_label: orderNumber,
+        details: { order_status: createdStatus, total, item_count: items.length },
+      });
       res.status(201).json(formatOrder(created as Record<string, unknown>));
     } catch {
       res.status(500).json({ error: "Failed to create order." });
@@ -1713,14 +2093,51 @@ async function startServer() {
       }
       const placeholders = ids.map(() => "?").join(",");
       const now = nowIso();
+      const actor = actorFromReq(req);
       if (action === "status" && req.body.order_status) {
-        await query(`UPDATE orders SET order_status = ?, updated_at = ? WHERE id IN (${placeholders})`, [String(req.body.order_status), now, ...ids]);
+        const nextStatus = String(req.body.order_status);
+        await query(`UPDATE orders SET order_status = ?, updated_at = ? WHERE id IN (${placeholders})`, [nextStatus, now, ...ids]);
+        for (const oid of ids) {
+          await syncOrderStockTransition(oid, nextStatus, actor);
+        }
+        await recordAuditLog({
+          actor,
+          action: "order.bulk_status_updated",
+          module: "orders",
+          entity_type: "order",
+          entity_label: `${ids.length} orders → ${nextStatus}`,
+          details: { count: ids.length, order_status: nextStatus, ids },
+        });
       } else if (action === "trash") {
         await query(`UPDATE orders SET trashed_at = ?, updated_at = ? WHERE id IN (${placeholders})`, [now, now, ...ids]);
+        await recordAuditLog({
+          actor,
+          action: "order.bulk_trashed",
+          module: "orders",
+          entity_type: "order",
+          entity_label: `${ids.length} orders trashed`,
+          details: { count: ids.length, ids },
+        });
       } else if (action === "restore") {
         await query(`UPDATE orders SET trashed_at = NULL, updated_at = ? WHERE id IN (${placeholders})`, [now, ...ids]);
+        await recordAuditLog({
+          actor,
+          action: "order.bulk_restored",
+          module: "orders",
+          entity_type: "order",
+          entity_label: `${ids.length} orders restored`,
+          details: { count: ids.length, ids },
+        });
       } else if (action === "delete") {
         await query(`DELETE FROM orders WHERE id IN (${placeholders})`, ids);
+        await recordAuditLog({
+          actor,
+          action: "order.bulk_deleted",
+          module: "orders",
+          entity_type: "order",
+          entity_label: `${ids.length} orders deleted`,
+          details: { count: ids.length, ids },
+        });
       }
       res.json({ ok: true });
     } catch {
@@ -1742,6 +2159,7 @@ async function startServer() {
         res.status(403).json({ error: "You do not have permission to edit orders." });
         return;
       }
+      const prev = (await query("SELECT order_number, order_status FROM orders WHERE id = ? LIMIT 1", [id])).rows[0];
       if (b.order_status !== undefined) {
         sets.push("order_status = ?");
         args.push(String(b.order_status));
@@ -1764,6 +2182,28 @@ async function startServer() {
       }
       args.push(id);
       await query(`UPDATE orders SET ${sets.join(", ")} WHERE id = ?`, args);
+      const actor = actorFromReq(req);
+      if (b.order_status !== undefined) {
+        await syncOrderStockTransition(id, String(b.order_status), actor);
+        await recordAuditLog({
+          actor,
+          action: "order.status_updated",
+          module: "orders",
+          entity_type: "order",
+          entity_id: id,
+          entity_label: prev?.order_number ? String(prev.order_number) : id,
+          details: { previous_status: prev?.order_status || null, new_status: String(b.order_status) },
+        });
+      } else if (b.trashed_at !== undefined) {
+        await recordAuditLog({
+          actor,
+          action: b.trashed_at ? "order.trashed" : "order.restored",
+          module: "orders",
+          entity_type: "order",
+          entity_id: id,
+          entity_label: prev?.order_number ? String(prev.order_number) : id,
+        });
+      }
       const updated = (await query("SELECT * FROM orders WHERE id = ?", [id])).rows[0];
       res.json(updated ? formatOrder(updated as Record<string, unknown>) : { ok: true });
     } catch {
@@ -1845,12 +2285,27 @@ async function startServer() {
     throw new HttpError(400, "No active delivery provider is configured. Add one in Admin → Delivery System.");
   }
 
+  const RESERVED_EXTRA_CONFIG_KEYS = new Set([
+    "CREDENTIAL_ENCRYPTION_KEY",
+    "TURSO_DATABASE_URL",
+    "TURSO_AUTH_TOKEN",
+    "RESEND_API_KEY",
+    "STEADFAST_API_KEY",
+    "STEADFAST_SECRET_KEY",
+  ]);
+
   function cleanExtraConfig(raw: unknown): Record<string, string> {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
     const entries: Array<[string, string]> = [];
     for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
       const key = String(k || "").trim().slice(0, 64);
       const val = String(v ?? "").trim().slice(0, 500);
+      if (key && RESERVED_EXTRA_CONFIG_KEYS.has(key.toUpperCase())) {
+        throw new HttpError(
+          400,
+          `${key.toUpperCase()} is a server environment secret and cannot be saved in Additional Configuration Fields. Remove it here and configure it in app Secrets (or Cloudflare Workers → Settings → Variables and Secrets).`
+        );
+      }
       if (key && val) entries.push([key, val]);
     }
     return Object.fromEntries(entries);
@@ -1900,9 +2355,9 @@ async function startServer() {
         return;
       }
 
+      const extraCfg = cleanExtraConfig(d.extra_config);
       const apiKeyEnc = encryptSecret(d.api_key);
       const secretKeyEnc = d.secret_key ? encryptSecret(d.secret_key) : "";
-      const extraCfg = cleanExtraConfig(d.extra_config);
       const configEnc = Object.keys(extraCfg).length > 0 ? encryptSecret(JSON.stringify(extraCfg)) : "";
 
       const id = newId();
@@ -1967,6 +2422,7 @@ async function startServer() {
         sets.push("api_base_url = ?");
         args.push(validated);
       }
+      const incomingExtraCfg = d.extra_config !== undefined ? cleanExtraConfig(d.extra_config) : null;
       if (d.api_key && d.api_key.length > 0) {
         sets.push("api_key_enc = ?");
         args.push(encryptSecret(d.api_key));
@@ -1975,14 +2431,13 @@ async function startServer() {
         sets.push("secret_key_enc = ?");
         args.push(encryptSecret(d.secret_key));
       }
-      if (d.extra_config !== undefined) {
-        const incoming = cleanExtraConfig(d.extra_config);
-        let merged = incoming;
-        if (existing.config_enc && Object.keys(incoming).length > 0) {
+      if (incomingExtraCfg !== null) {
+        let merged = incomingExtraCfg;
+        if (existing.config_enc && Object.keys(incomingExtraCfg).length > 0) {
           try {
             const oldObj = JSON.parse(decryptSecret(String(existing.config_enc)) || "{}");
             if (oldObj && typeof oldObj === "object") {
-              merged = { ...oldObj, ...incoming };
+              merged = { ...oldObj, ...incomingExtraCfg };
             }
           } catch {
             // replace with incoming if old cannot be decrypted
@@ -2085,6 +2540,7 @@ async function startServer() {
 
       const results = await dispatchOrdersToProvider(provider, dispatchInputs);
       const now = nowIso();
+      const actor = actorFromReq(req);
       let sent = 0;
       for (const item of results) {
         if (item.consignment_id || item.tracking_code) {
@@ -2102,8 +2558,19 @@ async function startServer() {
               item.order_id,
             ]
           );
+          await syncOrderStockTransition(item.order_id, "shipped", actor);
           sent++;
         }
+      }
+      if (sent > 0) {
+        await recordAuditLog({
+          actor,
+          action: "order.courier_dispatched",
+          module: "orders",
+          entity_type: "courier",
+          entity_label: `${sent} orders via ${provider.name}`,
+          details: { provider: provider.name, count: sent },
+        });
       }
 
       res.json({
@@ -2361,6 +2828,14 @@ async function startServer() {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
         [key, valueJson, nowIso()]
       );
+      await recordAuditLog({
+        actor: actorFromReq(req),
+        action: "setting.updated",
+        module: storeSettingsKeys.has(key) || key === "admin_menu_structure" ? "settings" : "pages",
+        entity_type: "setting",
+        entity_id: key,
+        entity_label: key,
+      });
       res.json({ ok: true, key });
     } catch {
       res.status(500).json({ error: "Failed to save settings." });

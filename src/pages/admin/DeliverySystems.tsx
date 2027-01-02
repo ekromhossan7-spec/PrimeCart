@@ -84,6 +84,15 @@ const PROVIDER_META: Record<
   },
 };
 
+const RESERVED_ENV_KEYS = new Set([
+  "CREDENTIAL_ENCRYPTION_KEY",
+  "TURSO_DATABASE_URL",
+  "TURSO_AUTH_TOKEN",
+  "RESEND_API_KEY",
+  "STEADFAST_API_KEY",
+  "STEADFAST_SECRET_KEY",
+]);
+
 const EMPTY_FORM = {
   id: "",
   name: "",
@@ -207,7 +216,25 @@ const AdminDeliverySystems = () => {
     for (const row of extraFields) {
       const k = row.key.trim();
       const v = row.value.trim();
+      if (k && RESERVED_ENV_KEYS.has(k.toUpperCase())) {
+        toast.error(
+          `${k.toUpperCase()} is a server secret and cannot be saved here. Remove it and set it in Cloudflare Workers → Settings → Variables and Secrets (or app Secrets).`
+        );
+        return;
+      }
       if (k && v) extraConfig[k] = v;
+    }
+
+    const willWriteCredentials =
+      !form.id ||
+      Boolean(form.api_key.trim()) ||
+      Boolean(form.secret_key.trim()) ||
+      Object.keys(extraConfig).length > 0;
+    if (!encryptionConfigured && willWriteCredentials) {
+      toast.error(
+        "Set CREDENTIAL_ENCRYPTION_KEY (32+ random characters) in Cloudflare Workers → Settings → Variables and Secrets (or app Secrets), then redeploy before saving credentials."
+      );
+      return;
     }
 
     setSaving(true);
@@ -311,6 +338,11 @@ const AdminDeliverySystems = () => {
   };
 
   const meta = PROVIDER_META[form.provider_type];
+  const reservedExtraKey = extraFields.find((row) => RESERVED_ENV_KEYS.has(row.key.trim().toUpperCase()))?.key.trim().toUpperCase() || null;
+  const hasPendingExtraValues = extraFields.some((row) => row.key.trim() && row.value.trim());
+  const willWriteCredentials =
+    !form.id || Boolean(form.api_key.trim()) || Boolean(form.secret_key.trim()) || hasPendingExtraValues;
+  const blockedByMissingEncryption = !encryptionConfigured && willWriteCredentials;
 
   return (
     <div className="space-y-6">
@@ -336,11 +368,19 @@ const AdminDeliverySystems = () => {
       {!encryptionConfigured && (
         <Card className="p-4 border-amber-300 bg-amber-50/90 text-amber-950 flex items-start gap-3">
           <ShieldAlert className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
-          <div className="text-sm space-y-1">
-            <p className="font-semibold">Encryption key required before saving credentials</p>
-            <p className="text-xs text-amber-900/90">
-              Add a random 32+ character <code className="px-1 py-0.5 rounded bg-amber-100 font-mono">CREDENTIAL_ENCRYPTION_KEY</code> in your app Secrets to enable AES-256-GCM encryption for API keys and secrets.
+          <div className="text-sm space-y-1.5">
+            <p className="font-semibold">Server encryption key required before saving credentials</p>
+            <p className="text-xs text-amber-900/90 leading-relaxed">
+              Add a random 32+ character <code className="px-1 py-0.5 rounded bg-amber-100 font-mono">CREDENTIAL_ENCRYPTION_KEY</code> as a <strong>server Secret</strong> (never inside Additional Configuration Fields):
             </p>
+            <ul className="text-xs text-amber-900/90 list-disc pl-4 space-y-0.5">
+              <li>
+                <strong>Cloudflare Workers (live site):</strong> Dashboard → Workers &amp; Pages → your worker → Settings → Variables and Secrets → add <code className="px-1 rounded bg-amber-100 font-mono">CREDENTIAL_ENCRYPTION_KEY</code> as a Secret, then redeploy.
+              </li>
+              <li>
+                <strong>App Preview:</strong> Settings → Secrets → add the exact same value so both environments can decrypt saved courier credentials.
+              </li>
+            </ul>
           </div>
         </Card>
       )}
@@ -507,6 +547,18 @@ const AdminDeliverySystems = () => {
           </DialogHeader>
 
           <form onSubmit={handleSave} className="space-y-4">
+            {!encryptionConfigured && (
+              <div className="p-3 rounded-lg border border-amber-300 bg-amber-50 text-amber-950 flex items-start gap-2.5 text-xs">
+                <ShieldAlert className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-semibold">Server encryption key is not configured yet</p>
+                  <p className="text-amber-900/90">
+                    Set <code className="px-1 rounded bg-amber-100 font-mono">CREDENTIAL_ENCRYPTION_KEY</code> (32+ random characters) in <strong>Cloudflare Workers → Settings → Variables and Secrets</strong> (or app Secrets) and redeploy. Do not enter it in Additional Configuration Fields below.
+                  </p>
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <Label htmlFor="ds-name">Delivery Service Provider Name *</Label>
@@ -592,45 +644,55 @@ const AdminDeliverySystems = () => {
 
             {/* Additional Encrypted Configuration Fields */}
             <div className="space-y-2 border-t border-border pt-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <div>
                   <Label className="text-sm font-semibold">Additional Configuration Fields</Label>
                   <p className="text-[11px] text-muted-foreground">
-                    Stored encrypted. Existing keys: {form.existing_extra_keys.length > 0 ? form.existing_extra_keys.join(", ") : "none"}
+                    Courier-specific encrypted fields only (e.g. store_id, username). Do not enter <code className="font-mono">CREDENTIAL_ENCRYPTION_KEY</code> here. Existing keys: {form.existing_extra_keys.length > 0 ? form.existing_extra_keys.join(", ") : "none"}
                   </p>
                 </div>
-                <Button type="button" variant="outline" size="sm" onClick={addExtraField} className="gap-1 h-8 text-xs">
+                <Button type="button" variant="outline" size="sm" onClick={addExtraField} className="gap-1 h-8 text-xs shrink-0">
                   <Plus className="h-3.5 w-3.5" /> Add Field
                 </Button>
               </div>
 
-              {extraFields.map((row, idx) => (
-                <div key={idx} className="flex gap-2 items-center">
-                  <Input
-                    value={row.key}
-                    onChange={(e) => updateExtraField(idx, "key", e.target.value)}
-                    placeholder="Field name (e.g. store_id)"
-                    className="h-9 flex-1 font-mono text-xs"
-                  />
-                  <Input
-                    type="password"
-                    autoComplete="new-password"
-                    value={row.value}
-                    onChange={(e) => updateExtraField(idx, "value", e.target.value)}
-                    placeholder="Value"
-                    className="h-9 flex-1 text-xs"
-                  />
-                  <Button
-                    type="button"
-                    size="icon"
-                    variant="ghost"
-                    className="h-9 w-9 text-destructive shrink-0"
-                    onClick={() => removeExtraField(idx)}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
-                </div>
-              ))}
+              {extraFields.map((row, idx) => {
+                const isReserved = RESERVED_ENV_KEYS.has(row.key.trim().toUpperCase());
+                return (
+                  <div key={idx} className="space-y-1">
+                    <div className="flex gap-2 items-center">
+                      <Input
+                        value={row.key}
+                        onChange={(e) => updateExtraField(idx, "key", e.target.value)}
+                        placeholder="Field name (e.g. store_id)"
+                        className={`h-9 flex-1 font-mono text-xs ${isReserved ? "border-destructive focus-visible:ring-destructive" : ""}`}
+                      />
+                      <Input
+                        type="password"
+                        autoComplete="new-password"
+                        value={row.value}
+                        onChange={(e) => updateExtraField(idx, "value", e.target.value)}
+                        placeholder="Value"
+                        className="h-9 flex-1 text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        className="h-9 w-9 text-destructive shrink-0"
+                        onClick={() => removeExtraField(idx)}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </Button>
+                    </div>
+                    {isReserved && (
+                      <p className="text-[11px] text-destructive">
+                        <code className="font-mono">{row.key.trim().toUpperCase()}</code> is a server environment secret and cannot be saved here. Remove this row and add it under Cloudflare Workers → Settings → Variables and Secrets (or app Secrets).
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
             </div>
 
             <div className="flex flex-wrap gap-6 py-1">
@@ -648,8 +710,18 @@ const AdminDeliverySystems = () => {
               <Button type="button" variant="outline" onClick={() => setDialogOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={saving} className="bg-primary hover:bg-accent text-primary-foreground px-5">
-                {saving ? "Saving..." : form.id ? "Save Changes" : "Add Delivery System"}
+              <Button
+                type="submit"
+                disabled={saving || blockedByMissingEncryption || Boolean(reservedExtraKey)}
+                className="bg-primary hover:bg-accent text-primary-foreground px-5"
+              >
+                {saving
+                  ? "Saving..."
+                  : blockedByMissingEncryption
+                    ? "Encryption Key Required"
+                    : form.id
+                      ? "Save Changes"
+                      : "Add Delivery System"}
               </Button>
             </div>
           </form>

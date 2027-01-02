@@ -42,11 +42,47 @@ export function hashPassword(password: string, salt?: string): { hash: string; s
   return { hash, salt: actualSalt };
 }
 
+const PBKDF2_PREFIX = "pbkdf2_v1";
+const HEX_RE = /^[0-9a-f]+$/i;
+
+function isEvenHex(value: string): boolean {
+  return value.length > 0 && value.length % 2 === 0 && HEX_RE.test(value);
+}
+
 export function verifyPassword(password: string, storedHash: string, salt: string): boolean {
-  const computed = crypto.scryptSync(password, salt, 64);
-  const expected = Buffer.from(storedHash, "hex");
-  if (computed.length !== expected.length) return false;
-  return crypto.timingSafeEqual(computed, expected);
+  if (!storedHash || !salt) return false;
+
+  // Match Cloudflare Worker Web Crypto PBKDF2-SHA256 format (src/edge/auth.ts)
+  if (storedHash.startsWith(`${PBKDF2_PREFIX}$`)) {
+    const parts = storedHash.split("$");
+    if (parts.length !== 3) return false;
+    const iterations = Number(parts[1]);
+    const expectedHex = parts[2];
+    if (!Number.isInteger(iterations) || iterations < 10_000 || iterations > 500_000) {
+      return false;
+    }
+    if (!isEvenHex(expectedHex) || !isEvenHex(salt)) return false;
+    try {
+      const saltBytes = Buffer.from(salt, "hex");
+      const computed = crypto.pbkdf2Sync(password, saltBytes, iterations, 32, "sha256");
+      const expected = Buffer.from(expectedHex, "hex");
+      if (computed.length !== expected.length) return false;
+      return crypto.timingSafeEqual(computed, expected);
+    } catch {
+      return false;
+    }
+  }
+
+  // Legacy Node scrypt hash format
+  if (!isEvenHex(storedHash)) return false;
+  try {
+    const computed = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(storedHash, "hex");
+    if (computed.length !== expected.length) return false;
+    return crypto.timingSafeEqual(computed, expected);
+  } catch {
+    return false;
+  }
 }
 
 export function hashToken(rawToken: string): string {

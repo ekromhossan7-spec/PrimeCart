@@ -338,6 +338,36 @@ const SCHEMA_STATEMENTS: string[] = [
     gtm_container_id TEXT,
     updated_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS stock_movements (
+    id TEXT PRIMARY KEY,
+    product_id TEXT NOT NULL,
+    product_name TEXT,
+    change_qty INTEGER NOT NULL,
+    previous_qty INTEGER NOT NULL,
+    new_qty INTEGER NOT NULL,
+    movement_type TEXT NOT NULL CHECK(movement_type IN ('manual_in', 'manual_out', 'order_confirmed', 'order_cancelled', 'order_returned', 'product_created', 'product_updated')),
+    reason TEXT NOT NULL,
+    reference_type TEXT,
+    reference_id TEXT,
+    actor_id TEXT,
+    actor_name TEXT,
+    actor_email TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY,
+    actor_id TEXT,
+    actor_name TEXT,
+    actor_email TEXT,
+    action TEXT NOT NULL,
+    module TEXT NOT NULL,
+    entity_type TEXT,
+    entity_id TEXT,
+    entity_label TEXT,
+    details TEXT NOT NULL DEFAULT '{}',
+    ip_address TEXT,
+    created_at TEXT NOT NULL
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id)`,
   `CREATE INDEX IF NOT EXISTS idx_products_slug ON products(slug)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id)`,
@@ -357,6 +387,11 @@ const SCHEMA_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_tracking_events_lp_created ON tracking_events(landing_page_id, created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_tracking_events_name_created ON tracking_events(event_name, created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_tracking_events_campaign ON tracking_events(utm_campaign)`,
+  `CREATE INDEX IF NOT EXISTS idx_stock_movements_product ON stock_movements(product_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_stock_movements_created ON stock_movements(created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_logs_module ON audit_logs(module, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_logs_actor ON audit_logs(actor_id)`,
 ];
 
 const DEFAULT_SETTINGS: Record<string, unknown> = {
@@ -395,6 +430,11 @@ const DEFAULT_SETTINGS: Record<string, unknown> = {
     show_tracking: true,
     show_notes: true,
   },
+  inventory_settings: {
+    low_stock_threshold: 10,
+    deduct_on_statuses: ["confirmed", "processing", "shipped", "delivered"],
+    restore_on_statuses: ["cancelled", "returned"],
+  },
 };
 
 export async function ensureSchema(): Promise<void> {
@@ -420,6 +460,7 @@ export async function ensureSchema(): Promise<void> {
           "ALTER TABLE users ADD COLUMN phone_normalized TEXT",
           "ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0",
           "ALTER TABLE users ADD COLUMN phone_verified INTEGER NOT NULL DEFAULT 0",
+          "ALTER TABLE orders ADD COLUMN stock_deducted INTEGER NOT NULL DEFAULT 0",
         ]) {
           try {
             await db.execute(colSql);

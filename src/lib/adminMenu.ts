@@ -26,6 +26,8 @@ import {
   Link2,
   Sparkles,
   Globe,
+  Boxes,
+  History,
 } from "lucide-react";
 import { api } from "@/lib/api";
 
@@ -66,6 +68,8 @@ export const ADMIN_ICON_OPTIONS: AdminIconOption[] = [
   { key: "link", label: "Link", icon: Link2 },
   { key: "globe", label: "Globe", icon: Globe },
   { key: "sparkles", label: "Highlights", icon: Sparkles },
+  { key: "boxes", label: "Inventory / Boxes", icon: Boxes },
+  { key: "history", label: "Audit Log / History", icon: History },
 ];
 
 const ICON_MAP = new Map<string, LucideIcon>(ADMIN_ICON_OPTIONS.map((o) => [o.key, o.icon]));
@@ -99,7 +103,9 @@ export const AVAILABLE_ADMIN_MENUS: CanonicalMenuBlueprint[] = [
   { id: "orders", title: "Orders", url: "/admin/orders", iconKey: "orders", permission: "orders.view", category: "core", description: "Manage orders & invoices" },
   { id: "incomplete-orders", title: "Incomplete Orders", url: "/admin/incomplete-orders", iconKey: "alert", permission: "incomplete_orders.view", category: "core", description: "Abandoned checkout list" },
   { id: "recovery-analytics", title: "Recovery Analytics", url: "/admin/recovery-analytics", iconKey: "activity", permission: "recovery_analytics.view", category: "core", description: "Recovery performance metrics" },
-  { id: "products", title: "Products", url: "/admin/products", iconKey: "package", permission: "products.view", category: "core", description: "Catalog & stock management" },
+  { id: "products", title: "Products", url: "/admin/products", iconKey: "package", permission: "products.view", category: "core", description: "Catalog & pricing" },
+  { id: "stock-management", title: "Stock Management", url: "/admin/stock-management", iconKey: "boxes", permission: "stock_management.view", category: "core", description: "Inventory, adjustments & low-stock alerts" },
+  { id: "audit-logs", title: "Audit Log", url: "/admin/audit-logs", iconKey: "history", permission: "audit_logs.view", category: "employees", description: "Dynamic admin activity history" },
   { id: "categories", title: "Categories", url: "/admin/categories", iconKey: "categories", permission: "categories.view", category: "core", description: "Category sorting & images" },
   { id: "coupons", title: "Coupons", url: "/admin/coupons", iconKey: "tag", permission: "coupons.view", category: "core", description: "Promo discount codes" },
   { id: "shipping", title: "Shipping", url: "/admin/shipping", iconKey: "truck", permission: "shipping.view", category: "core", description: "Delivery zones & charges" },
@@ -127,6 +133,7 @@ export const DEFAULT_ADMIN_MENU_STRUCTURE: AdminMenuNode[] = [
   { id: "incomplete-orders", title: "Incomplete Orders", url: "/admin/incomplete-orders", iconKey: "alert", permission: "incomplete_orders.view" },
   { id: "recovery-analytics", title: "Recovery Analytics", url: "/admin/recovery-analytics", iconKey: "activity", permission: "recovery_analytics.view" },
   { id: "products", title: "Products", url: "/admin/products", iconKey: "package", permission: "products.view" },
+  { id: "stock-management", title: "Stock Management", url: "/admin/stock-management", iconKey: "boxes", permission: "stock_management.view" },
   { id: "categories", title: "Categories", url: "/admin/categories", iconKey: "categories", permission: "categories.view" },
   { id: "coupons", title: "Coupons", url: "/admin/coupons", iconKey: "tag", permission: "coupons.view" },
   { id: "shipping", title: "Shipping", url: "/admin/shipping", iconKey: "truck", permission: "shipping.view" },
@@ -162,6 +169,7 @@ export const DEFAULT_ADMIN_MENU_STRUCTURE: AdminMenuNode[] = [
       { id: "settings", title: "Global Settings", url: "/admin/settings", iconKey: "sliders", permission: "settings.view" },
       { id: "delivery-systems", title: "Delivery System", url: "/admin/delivery-systems", iconKey: "plug", permission: "delivery_systems.view" },
       { id: "menu-management", title: "Menu Management", url: "/admin/menu-management", iconKey: "list_tree", permission: "settings.view" },
+      { id: "audit-logs", title: "Audit Log", url: "/admin/audit-logs", iconKey: "history", permission: "audit_logs.view" },
     ],
   },
 ];

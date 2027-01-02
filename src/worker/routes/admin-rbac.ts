@@ -36,6 +36,7 @@ import {
   getRawTrackingSettingsEdge,
   sendMetaCapiEventEdge,
 } from "../meta-capi-edge.ts";
+import { actorFromContext, recordAuditLogEdge } from "./inventory-audit.ts";
 
 const roleSchema = z.object({
   name: z.string().trim().min(2).max(80),
@@ -152,6 +153,15 @@ export function registerAdminRbacRoutes(router: WorkerRouter) {
     const id = newId();
     const now = nowIso();
     await queryDb(rc.env, "INSERT INTO custom_roles (id, name, description, permissions, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", [id, parsed.data.name, parsed.data.description, JSON.stringify(cleanPerms), now, now]);
+    await recordAuditLogEdge(rc.env, {
+      actor: actorFromContext(rc),
+      action: "role.created",
+      module: "roles",
+      entity_type: "role",
+      entity_id: id,
+      entity_label: parsed.data.name,
+      details: { permissions_count: cleanPerms.length },
+    });
     return jsonResponse({ id, name: parsed.data.name, description: parsed.data.description, permissions: cleanPerms, employee_count: 0, created_at: now, updated_at: now }, 201);
   });
 
@@ -170,6 +180,15 @@ export function registerAdminRbacRoutes(router: WorkerRouter) {
     }
     const now = nowIso();
     await queryDb(rc.env, "UPDATE custom_roles SET name = ?, description = ?, permissions = ?, updated_at = ? WHERE id = ?", [parsed.data.name, parsed.data.description, JSON.stringify(cleanPerms), now, id]);
+    await recordAuditLogEdge(rc.env, {
+      actor: actorFromContext(rc),
+      action: "role.updated",
+      module: "roles",
+      entity_type: "role",
+      entity_id: id,
+      entity_label: parsed.data.name,
+      details: { permissions_count: cleanPerms.length },
+    });
     const cnt = await queryDb(rc.env, "SELECT COUNT(*) as cnt FROM user_custom_roles WHERE role_id = ?", [id]);
     return jsonResponse({ id, name: parsed.data.name, description: parsed.data.description, permissions: cleanPerms, employee_count: toNum(cnt.rows[0]?.cnt, 0), created_at: String(existing.rows[0].created_at), updated_at: now });
   });
@@ -178,12 +197,20 @@ export function registerAdminRbacRoutes(router: WorkerRouter) {
     const guard = requirePermission(rc, "roles.delete");
     if (guard instanceof Response) return guard;
     const id = rc.params.id;
-    const existing = await queryDb(rc.env, "SELECT id, permissions FROM custom_roles WHERE id = ?", [id]);
+    const existing = await queryDb(rc.env, "SELECT id, name, permissions FROM custom_roles WHERE id = ?", [id]);
     if (existing.rows.length === 0) return jsonResponse({ error: "Role not found." }, 404);
     const oldPerms = sanitizePermissions(parseJson<string[]>(existing.rows[0].permissions, []));
     if (!hasAllRequestedPermissions(rc.authUser, oldPerms)) return jsonResponse({ error: "You cannot delete a role above your access level." }, 403);
     await queryDb(rc.env, "DELETE FROM user_custom_roles WHERE role_id = ?", [id]);
     await queryDb(rc.env, "DELETE FROM custom_roles WHERE id = ?", [id]);
+    await recordAuditLogEdge(rc.env, {
+      actor: actorFromContext(rc),
+      action: "role.deleted",
+      module: "roles",
+      entity_type: "role",
+      entity_id: id,
+      entity_label: String(existing.rows[0].name || id),
+    });
     return jsonResponse({ ok: true });
   });
 
@@ -301,6 +328,15 @@ export function registerAdminRbacRoutes(router: WorkerRouter) {
       await queryDb(rc.env, "INSERT OR IGNORE INTO user_custom_roles (id, user_id, role_id, created_at) VALUES (?, ?, ?, ?)", [newId(), userId, rid, now]);
     }
     const access = await getUserAccessEdge(rc.env, userId);
+    await recordAuditLogEdge(rc.env, {
+      actor: actorFromContext(rc),
+      action: "employee.created",
+      module: "employees",
+      entity_type: "employee",
+      entity_id: userId,
+      entity_label: `${parsed.data.full_name} (${value})`,
+      details: { roles: access.customRoles.map((r) => r.name) },
+    });
     return jsonResponse(
       {
         id: userId,

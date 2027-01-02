@@ -15,7 +15,7 @@ function getEncryptionKey(): Buffer {
   if (raw.length < 16) {
     throw new HttpError(
       503,
-      "Server encryption key is not configured. Add CREDENTIAL_ENCRYPTION_KEY (32+ characters) in Secrets before saving delivery credentials."
+      "Server encryption key is not configured. Set CREDENTIAL_ENCRYPTION_KEY (32+ random characters) in app Secrets (and matching value in Cloudflare Workers → Settings → Variables and Secrets if sharing a database). Do not enter it in Additional Configuration Fields."
     );
   }
   return crypto.createHash("sha256").update(raw, "utf8").digest();

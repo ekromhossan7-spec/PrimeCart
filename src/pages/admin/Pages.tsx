@@ -87,13 +87,22 @@ const AdminPages = () => {
     enabled: boolean;
     title: string;
     subtitle: string;
+    mode: "manual" | "auto" | "hybrid";
+    period: "7d" | "30d" | "all";
+    auto_limit: number;
     product_ids: string[];
   }>({
     enabled: true,
     title: "Top Selling Products",
-    subtitle: "Customer favorites hand-picked from our catalog",
+    subtitle: "Most popular picks based on verified customer orders",
+    mode: "hybrid",
+    period: "30d",
+    auto_limit: 8,
     product_ids: [],
   });
+  const [autoRankingPreview, setAutoRankingPreview] = useState<
+    Array<{ rank: number; units_sold: number; order_count: number; product: CatalogProduct }>
+  >([]);
   const [catalog, setCatalog] = useState<CatalogProduct[]>([]);
   const [productQuery, setProductQuery] = useState("");
 
@@ -164,6 +173,12 @@ const AdminPages = () => {
         enabled: ts.enabled !== false,
         title: typeof ts.title === "string" ? ts.title : p.title,
         subtitle: typeof ts.subtitle === "string" ? ts.subtitle : p.subtitle,
+        mode:
+          ts.mode === "manual" || ts.mode === "auto" || ts.mode === "hybrid"
+            ? ts.mode
+            : "hybrid",
+        period: ts.period === "7d" || ts.period === "30d" || ts.period === "all" ? ts.period : "30d",
+        auto_limit: Math.min(Math.max(Math.round(Number(ts.auto_limit) || 8), 1), 24),
         product_ids: Array.isArray(ts.product_ids) ? ts.product_ids.map((id: unknown) => String(id)).filter(Boolean) : [],
       }));
     }
@@ -180,6 +195,16 @@ const AdminPages = () => {
   useEffect(() => {
     loadAll();
   }, []);
+
+  useEffect(() => {
+    api<{
+      items?: Array<{ rank: number; units_sold: number; order_count: number; product: CatalogProduct }>;
+    }>(
+      `/api/products/top-selling-ranking?period=${topSelling.period}&limit=${topSelling.auto_limit}`
+    )
+      .then((res) => setAutoRankingPreview(Array.isArray(res?.items) ? res.items : []))
+      .catch(() => setAutoRankingPreview([]));
+  }, [topSelling.period, topSelling.auto_limit]);
 
   const saveKey = async (key: string, value: unknown) => {
     try {
@@ -802,6 +827,109 @@ const AdminPages = () => {
                   placeholder="Customer favorites hand-picked from our catalog"
                 />
               </div>
+            </div>
+
+            {/* Dual Selection Mode & Automatic Ranking Controls */}
+            <div className="rounded-xl border border-border bg-muted/30 p-4 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <Label className="text-xs font-semibold text-foreground">Selection Mode</Label>
+                  <p className="text-xs text-muted-foreground">
+                    Combine manual picks with automatic order-based rankings or choose one method.
+                  </p>
+                </div>
+                <div className="flex items-center gap-1 p-1 bg-background border border-border rounded-lg shrink-0">
+                  {(
+                    [
+                      ["hybrid", "Combined"],
+                      ["auto", "Automatic"],
+                      ["manual", "Manual"],
+                    ] as const
+                  ).map(([m, label]) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setTopSelling({ ...topSelling, mode: m })}
+                      className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
+                        topSelling.mode === m
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {topSelling.mode !== "manual" && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div>
+                    <Label className="text-xs">Ranking Period</Label>
+                    <select
+                      value={topSelling.period}
+                      onChange={(e) =>
+                        setTopSelling({
+                          ...topSelling,
+                          period: e.target.value === "7d" ? "7d" : e.target.value === "all" ? "all" : "30d",
+                        })
+                      }
+                      className="mt-1 flex h-9 w-full rounded-md border border-input bg-background px-3 text-xs text-foreground"
+                    >
+                      <option value="7d">Last 7 Days</option>
+                      <option value="30d">Last 30 Days</option>
+                      <option value="all">All Time</option>
+                    </select>
+                  </div>
+                  <div>
+                    <Label className="text-xs">Auto-Ranked Products Limit</Label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={24}
+                      value={topSelling.auto_limit}
+                      onChange={(e) =>
+                        setTopSelling({
+                          ...topSelling,
+                          auto_limit: Math.min(Math.max(Math.round(Number(e.target.value) || 8), 1), 24),
+                        })
+                      }
+                      className="mt-1 h-9 text-xs tabular-nums"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {topSelling.mode !== "manual" && (
+                <div className="space-y-2 pt-1">
+                  <Label className="text-xs text-muted-foreground">
+                    Live Order-Based Ranking Preview ({autoRankingPreview.length})
+                  </Label>
+                  {autoRankingPreview.length === 0 ? (
+                    <p className="text-xs text-muted-foreground py-2">
+                      No confirmed or delivered orders in this period yet. Products will rank here automatically as eligible orders are placed.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {autoRankingPreview.slice(0, 6).map((item) => (
+                        <div
+                          key={item.product.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-medium text-foreground truncate">
+                              #{item.rank} {item.product.name}
+                            </p>
+                            <p className="text-[11px] text-muted-foreground tabular-nums">
+                              {item.units_sold} sold · {item.order_count} order{item.order_count === 1 ? "" : "s"}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Selected ordered list */}

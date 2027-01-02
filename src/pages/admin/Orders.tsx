@@ -11,7 +11,7 @@ import AdminCreateOrder from "@/components/admin/AdminCreateOrder";
 import { api } from "@/lib/api";
 import { toast } from "sonner";
 
-const STATUS_OPTIONS = ["pending", "confirmed", "processing", "shipped", "delivered", "cancelled"] as const;
+const STATUS_OPTIONS = ["pending", "confirmed", "processing", "shipped", "delivered", "cancelled", "returned"] as const;
 
 interface ProviderOption {
   id: string;

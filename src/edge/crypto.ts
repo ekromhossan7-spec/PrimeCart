@@ -93,7 +93,7 @@ async function importAesKey(env?: CloudflareEnv): Promise<CryptoKey> {
   if (raw.length < 16) {
     throw new EdgeHttpError(
       503,
-      "Server encryption key is not configured. Set CREDENTIAL_ENCRYPTION_KEY (32+ characters) before saving delivery credentials."
+      "Server encryption key is not configured. Set CREDENTIAL_ENCRYPTION_KEY (32+ random characters) in Cloudflare Workers → Settings → Variables and Secrets (or app Secrets) and redeploy. Do not enter it in Additional Configuration Fields."
     );
   }
   const keyBytes = await sha256Bytes(raw);

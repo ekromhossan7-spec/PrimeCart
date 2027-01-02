@@ -41,8 +41,23 @@ import {
   type DecryptedProvider,
   type ProviderType,
 } from "../delivery-edge.ts";
+import {
+  actorFromContext,
+  recordAuditLogEdge,
+  recordStockMovementEdge,
+  syncOrderStockTransitionEdge,
+} from "./inventory-audit.ts";
 
 const providerTypeSchema = z.enum(["steadfast", "pathao", "redx", "custom"]);
+
+const RESERVED_EXTRA_CONFIG_KEYS = new Set([
+  "CREDENTIAL_ENCRYPTION_KEY",
+  "TURSO_DATABASE_URL",
+  "TURSO_AUTH_TOKEN",
+  "RESEND_API_KEY",
+  "STEADFAST_API_KEY",
+  "STEADFAST_SECRET_KEY",
+]);
 
 function cleanExtraConfig(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
@@ -50,6 +65,12 @@ function cleanExtraConfig(raw: unknown): Record<string, string> {
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     const key = String(k || "").trim().slice(0, 64);
     const val = String(v ?? "").trim().slice(0, 500);
+    if (key && RESERVED_EXTRA_CONFIG_KEYS.has(key.toUpperCase())) {
+      throw new EdgeHttpError(
+        400,
+        `${key.toUpperCase()} is a server environment secret and cannot be saved in Additional Configuration Fields. Remove it here and configure it in Cloudflare Workers → Settings → Variables and Secrets (or app Secrets).`
+      );
+    }
     if (key && val) entries.push([key, val]);
   }
   return Object.fromEntries(entries);
@@ -225,6 +246,31 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
       ]
     );
     const created = (await queryDb(rc.env, "SELECT * FROM products WHERE id = ?", [id])).rows[0];
+    const initQty = Math.max(0, Math.round(toNum(b.stock_quantity, 0)));
+    const actor = actorFromContext(rc);
+    if (initQty > 0) {
+      await recordStockMovementEdge(rc.env, {
+        product_id: id,
+        product_name: name,
+        change_qty: initQty,
+        previous_qty: 0,
+        new_qty: initQty,
+        movement_type: "product_created",
+        reason: "Initial stock set when product was created",
+        reference_type: "product",
+        reference_id: id,
+        actor,
+      });
+    }
+    await recordAuditLogEdge(rc.env, {
+      actor,
+      action: "product.created",
+      module: "products",
+      entity_type: "product",
+      entity_id: id,
+      entity_label: name,
+      details: { price: toNum(b.price, 0), stock_quantity: initQty, sku: b.sku || null },
+    });
     return jsonResponse(formatProduct(created as Record<string, unknown>), 201);
   });
 
@@ -232,12 +278,16 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
     const guard = requirePermission(rc, "products.edit");
     if (guard instanceof Response) return guard;
     const id = rc.params.id;
+    const prevRes = await queryDb(rc.env, "SELECT name, stock_quantity FROM products WHERE id = ? LIMIT 1", [id]);
+    const prevRow = prevRes.rows[0];
+    const prevQty = prevRow ? Math.max(0, Math.round(toNum(prevRow.stock_quantity, 0))) : 0;
     const b = await readJson(rc.request);
     const name = String(b.name || "").trim();
     if (!name) return jsonResponse({ error: "Product name is required." }, 400);
     const baseSlug = safeSlug(String(b.slug || name));
     let slug = baseSlug;
     if ((await queryDb(rc.env, "SELECT id FROM products WHERE slug = ? AND id != ?", [slug, id])).rows.length > 0) slug = `${baseSlug}-${generateShortHex(2)}`;
+    const nextQty = Math.max(0, Math.round(toNum(b.stock_quantity, 0)));
     await queryDb(
       rc.env,
       `UPDATE products SET
@@ -258,7 +308,7 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
         JSON.stringify(Array.isArray(b.tags) ? b.tags : []),
         b.sku || null,
         b.in_stock === false ? 0 : 1,
-        toNum(b.stock_quantity, 0),
+        nextQty,
         b.featured ? 1 : 0,
         nowIso(),
         id,
@@ -266,13 +316,46 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
     );
     const updated = (await queryDb(rc.env, "SELECT * FROM products WHERE id = ?", [id])).rows[0];
     if (!updated) return jsonResponse({ error: "Product not found." }, 404);
+    const actor = actorFromContext(rc);
+    if (prevRow && nextQty !== prevQty) {
+      await recordStockMovementEdge(rc.env, {
+        product_id: id,
+        product_name: name,
+        change_qty: nextQty - prevQty,
+        previous_qty: prevQty,
+        new_qty: nextQty,
+        movement_type: "product_updated",
+        reason: "Stock quantity updated from product editor",
+        reference_type: "product",
+        reference_id: id,
+        actor,
+      });
+    }
+    await recordAuditLogEdge(rc.env, {
+      actor,
+      action: "product.updated",
+      module: "products",
+      entity_type: "product",
+      entity_id: id,
+      entity_label: name,
+      details: { price: toNum(b.price, 0), previous_qty: prevQty, stock_quantity: nextQty },
+    });
     return jsonResponse(formatProduct(updated as Record<string, unknown>));
   });
 
   router.delete("/api/admin/products/:id", async (rc: RouteContext) => {
     const guard = requirePermission(rc, "products.delete");
     if (guard instanceof Response) return guard;
+    const prev = (await queryDb(rc.env, "SELECT name FROM products WHERE id = ? LIMIT 1", [rc.params.id])).rows[0];
     await queryDb(rc.env, "DELETE FROM products WHERE id = ?", [rc.params.id]);
+    await recordAuditLogEdge(rc.env, {
+      actor: actorFromContext(rc),
+      action: "product.deleted",
+      module: "products",
+      entity_type: "product",
+      entity_id: rc.params.id,
+      entity_label: prev?.name ? String(prev.name) : rc.params.id,
+    });
     return jsonResponse({ ok: true });
   });
 
@@ -350,12 +433,24 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
     const id = newId();
     const orderNumber = `PC-${Date.now().toString(36).toUpperCase()}-${generateShortHex(2).toUpperCase()}`;
     const now = nowIso();
+    const orderStatus = String(b.order_status || "pending");
     await queryDb(
       rc.env,
       `INSERT INTO orders (id, order_number, user_id, guest_email, guest_phone, shipping_address, items, subtotal, delivery_charge, discount_amount, total, order_status, notes, created_at, updated_at)
        VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, orderNumber, b.guest_email || null, b.guest_phone || null, JSON.stringify(b.shipping_address || {}), JSON.stringify(items), subtotal, deliveryCharge, discountAmount, total, String(b.order_status || "pending"), String(b.notes || ""), now, now]
+      [id, orderNumber, b.guest_email || null, b.guest_phone || null, JSON.stringify(b.shipping_address || {}), JSON.stringify(items), subtotal, deliveryCharge, discountAmount, total, orderStatus, String(b.notes || ""), now, now]
     );
+    const actor = actorFromContext(rc);
+    await syncOrderStockTransitionEdge(rc.env, id, orderStatus, actor);
+    await recordAuditLogEdge(rc.env, {
+      actor,
+      action: "order.created",
+      module: "orders",
+      entity_type: "order",
+      entity_id: id,
+      entity_label: orderNumber,
+      details: { order_status: orderStatus, total, item_count: items.length },
+    });
     const created = (await queryDb(rc.env, "SELECT * FROM orders WHERE id = ?", [id])).rows[0];
     return jsonResponse(formatOrder(created as Record<string, unknown>), 201);
   });
@@ -375,14 +470,51 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
     if (ids.length === 0) return jsonResponse({ error: "No orders selected." }, 400);
     const placeholders = ids.map(() => "?").join(",");
     const now = nowIso();
+    const actor = actorFromContext(rc);
     if (action === "status" && b.order_status) {
-      await queryDb(rc.env, `UPDATE orders SET order_status = ?, updated_at = ? WHERE id IN (${placeholders})`, [String(b.order_status), now, ...ids]);
+      const nextStatus = String(b.order_status);
+      await queryDb(rc.env, `UPDATE orders SET order_status = ?, updated_at = ? WHERE id IN (${placeholders})`, [nextStatus, now, ...ids]);
+      for (const oid of ids) {
+        await syncOrderStockTransitionEdge(rc.env, oid, nextStatus, actor);
+      }
+      await recordAuditLogEdge(rc.env, {
+        actor,
+        action: "order.bulk_status_updated",
+        module: "orders",
+        entity_type: "order",
+        entity_label: `${ids.length} orders → ${nextStatus}`,
+        details: { count: ids.length, order_status: nextStatus, ids },
+      });
     } else if (action === "trash") {
       await queryDb(rc.env, `UPDATE orders SET trashed_at = ?, updated_at = ? WHERE id IN (${placeholders})`, [now, now, ...ids]);
+      await recordAuditLogEdge(rc.env, {
+        actor,
+        action: "order.bulk_trashed",
+        module: "orders",
+        entity_type: "order",
+        entity_label: `${ids.length} orders trashed`,
+        details: { count: ids.length, ids },
+      });
     } else if (action === "restore") {
       await queryDb(rc.env, `UPDATE orders SET trashed_at = NULL, updated_at = ? WHERE id IN (${placeholders})`, [now, ...ids]);
+      await recordAuditLogEdge(rc.env, {
+        actor,
+        action: "order.bulk_restored",
+        module: "orders",
+        entity_type: "order",
+        entity_label: `${ids.length} orders restored`,
+        details: { count: ids.length, ids },
+      });
     } else if (action === "delete") {
       await queryDb(rc.env, `DELETE FROM orders WHERE id IN (${placeholders})`, ids);
+      await recordAuditLogEdge(rc.env, {
+        actor,
+        action: "order.bulk_deleted",
+        module: "orders",
+        entity_type: "order",
+        entity_label: `${ids.length} orders deleted`,
+        details: { count: ids.length, ids },
+      });
     }
     return jsonResponse({ ok: true });
   });
@@ -396,6 +528,7 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
     if ((b.order_status !== undefined || b.notes !== undefined || b.tracking_code !== undefined || b.courier_status !== undefined || b.trashed_at === null) && !userHasPermission(rc.authUser, "orders.edit")) {
       return jsonResponse({ error: "You do not have permission to edit orders." }, 403);
     }
+    const prev = (await queryDb(rc.env, "SELECT order_number, order_status FROM orders WHERE id = ? LIMIT 1", [id])).rows[0];
     const sets: string[] = ["updated_at = ?"];
     const args: (string | number | null)[] = [nowIso()];
     if (b.order_status !== undefined) { sets.push("order_status = ?"); args.push(String(b.order_status)); }
@@ -405,6 +538,28 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
     if (b.trashed_at !== undefined) { sets.push("trashed_at = ?"); args.push(b.trashed_at ? String(b.trashed_at) : null); }
     args.push(id);
     await queryDb(rc.env, `UPDATE orders SET ${sets.join(", ")} WHERE id = ?`, args);
+    const actor = actorFromContext(rc);
+    if (b.order_status !== undefined) {
+      await syncOrderStockTransitionEdge(rc.env, id, String(b.order_status), actor);
+      await recordAuditLogEdge(rc.env, {
+        actor,
+        action: "order.status_updated",
+        module: "orders",
+        entity_type: "order",
+        entity_id: id,
+        entity_label: prev?.order_number ? String(prev.order_number) : id,
+        details: { previous_status: prev?.order_status || null, new_status: String(b.order_status) },
+      });
+    } else if (b.trashed_at !== undefined) {
+      await recordAuditLogEdge(rc.env, {
+        actor,
+        action: b.trashed_at ? "order.trashed" : "order.restored",
+        module: "orders",
+        entity_type: "order",
+        entity_id: id,
+        entity_label: prev?.order_number ? String(prev.order_number) : id,
+      });
+    }
     const updated = (await queryDb(rc.env, "SELECT * FROM orders WHERE id = ?", [id])).rows[0];
     return jsonResponse(updated ? formatOrder(updated as Record<string, unknown>) : { ok: true });
   });
@@ -430,9 +585,10 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
     if (!name || !pt.success) return jsonResponse({ error: "Enter a valid provider name and type." }, 400);
     const baseUrl = b.api_base_url?.trim() ? validateExternalBaseUrl(b.api_base_url) : DEFAULT_BASE_URLS[pt.data] || null;
     if (pt.data === "custom" && !baseUrl) return jsonResponse({ error: "Custom providers require an HTTPS API Base URL." }, 400);
+    if (pt.data === "steadfast" && !b.secret_key?.trim()) return jsonResponse({ error: "Secret Key is required for Steadfast Courier." }, 400);
+    const cleanedCfg = cleanExtraConfig(b.extra_config);
     const apiKeyEnc = b.api_key?.trim() ? await encryptSecretEdge(String(b.api_key), rc.env) : "";
     const secretKeyEnc = b.secret_key?.trim() ? await encryptSecretEdge(String(b.secret_key), rc.env) : "";
-    const cleanedCfg = cleanExtraConfig(b.extra_config);
     const configEnc = Object.keys(cleanedCfg).length > 0 ? await encryptSecretEdge(JSON.stringify(cleanedCfg), rc.env) : "";
     const id = newId();
     const now = nowIso();
@@ -463,6 +619,11 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
       ? (String(b.api_base_url).trim() ? validateExternalBaseUrl(String(b.api_base_url)) : DEFAULT_BASE_URLS[pt.data] || null)
       : (existing.api_base_url ? String(existing.api_base_url) : null);
 
+    const cleanedIncomingCfg =
+      b.extra_config && typeof b.extra_config === "object" && !b.clear_extra_config
+        ? cleanExtraConfig(b.extra_config)
+        : null;
+
     let apiKeyEnc = existing.api_key_enc ? String(existing.api_key_enc) : "";
     if (b.clear_api_key) apiKeyEnc = "";
     else if (typeof b.api_key === "string" && b.api_key.trim()) apiKeyEnc = await encryptSecretEdge(b.api_key.trim(), rc.env);
@@ -473,9 +634,8 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
 
     let configEnc = existing.config_enc ? String(existing.config_enc) : "";
     if (b.clear_extra_config) configEnc = "";
-    else if (b.extra_config && typeof b.extra_config === "object") {
-      const cleaned = cleanExtraConfig(b.extra_config);
-      configEnc = Object.keys(cleaned).length > 0 ? await encryptSecretEdge(JSON.stringify(cleaned), rc.env) : "";
+    else if (cleanedIncomingCfg !== null) {
+      configEnc = Object.keys(cleanedIncomingCfg).length > 0 ? await encryptSecretEdge(JSON.stringify(cleanedIncomingCfg), rc.env) : "";
     }
 
     const isDefault = b.is_default !== undefined ? (b.is_default ? 1 : 0) : toNum(existing.is_default, 0);
@@ -532,13 +692,23 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
     });
     const results = await dispatchOrdersToProviderEdge(provider, dispatchInputs);
     const now = nowIso();
+    const actor = actorFromContext(rc);
     for (const r of results) {
       await queryDb(
         rc.env,
         "UPDATE orders SET consignment_id = ?, tracking_code = ?, courier_status = ?, courier_provider_id = ?, courier_provider_name = ?, order_status = 'shipped', updated_at = ? WHERE id = ?",
         [r.consignment_id, r.tracking_code, r.courier_status, provider.id, provider.name, now, r.order_id]
       );
+      await syncOrderStockTransitionEdge(rc.env, r.order_id, "shipped", actor);
     }
+    await recordAuditLogEdge(rc.env, {
+      actor,
+      action: "order.courier_dispatched",
+      module: "orders",
+      entity_type: "courier",
+      entity_label: `${results.length} orders via ${provider.name}`,
+      details: { provider: provider.name, count: results.length },
+    });
     return jsonResponse({ ok: true, dispatched: results.length, provider: provider.name, results });
   });
 
@@ -692,6 +862,14 @@ export function registerAdminCatalogRoutes(router: WorkerRouter) {
       "INSERT INTO site_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
       [key, JSON.stringify(body?.value ?? {}), nowIso()]
     );
+    await recordAuditLogEdge(rc.env, {
+      actor: actorFromContext(rc),
+      action: "setting.updated",
+      module: storeSettingsKeys.has(key) || key === "admin_menu_structure" ? "settings" : "pages",
+      entity_type: "setting",
+      entity_id: key,
+      entity_label: key,
+    });
     return jsonResponse({ ok: true, key });
   });
 

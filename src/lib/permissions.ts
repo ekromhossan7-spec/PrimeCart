@@ -144,6 +144,20 @@ export const PERMISSION_MODULES: PermissionModule[] = [
     actions: ["view", "create", "edit", "delete", "manage"],
   },
   {
+    key: "stock_management",
+    label: "Stock Management",
+    description: "Monitor inventory quantities, view stock movements, make manual adjustments, and configure low-stock alerts.",
+    route: "/admin/stock-management",
+    actions: ["view", "edit", "manage"],
+  },
+  {
+    key: "audit_logs",
+    label: "Audit Log",
+    description: "Inspect the chronological history of administrative changes across products, stock, orders, roles, and settings.",
+    route: "/admin/audit-logs",
+    actions: ["view"],
+  },
+  {
     key: "employees",
     label: "Employees",
     description: "Create employee accounts, assign roles, and manage staff access.",

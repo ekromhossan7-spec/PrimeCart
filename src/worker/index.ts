@@ -15,9 +15,11 @@ import { registerAuthRoutes } from "./routes/auth.ts";
 import { registerStorefrontRoutes } from "./routes/storefront.ts";
 import { handleUploadServe, registerAdminCatalogRoutes } from "./routes/admin-catalog.ts";
 import { registerAdminRbacRoutes } from "./routes/admin-rbac.ts";
+import { registerInventoryAuditRoutes } from "./routes/inventory-audit.ts";
 
 const router = new WorkerRouter();
 registerAuthRoutes(router);
+registerInventoryAuditRoutes(router);
 registerStorefrontRoutes(router);
 registerAdminCatalogRoutes(router);
 registerAdminRbacRoutes(router);
